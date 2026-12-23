@@ -544,7 +544,8 @@ export function exportSessionToCSV(session: RecordedSession): void {
     ),
     '',
     '# High-Frequency Time-Series Telemetry',
-    'Elapsed (s),Stage Index,Stage Type,Stage Elapsed (s),Power (W),Relative Power (W/kg),Cadence (RPM),Heart Rate (BPM),Torque (N*m),Resistance (%)',
+    '# Note: Trainer Brake Level Proxy (%) is the mapped electromagnetic brake scale (0-100% derived from target torque via gain) — not % body weight or % max effort',
+    'Elapsed (s),Stage Index,Stage Type,Stage Elapsed (s),Power (W),Relative Power (W/kg),Cadence (RPM),Heart Rate (BPM),Torque (N*m),Trainer Brake Level Proxy (%)',
     ...session.samples.map((s) =>
       [
         s.elapsedSec.toFixed(3),

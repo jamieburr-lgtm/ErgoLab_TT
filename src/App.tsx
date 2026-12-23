@@ -193,6 +193,40 @@ const ROUTE_SEQUENCE: RouteEnvironmentId[] = ['alpine', 'coastal', 'sunset'];
 export default function App() {
   const [view, setView] = useState<WorkspaceView>('console');
   const [theme, setTheme] = useState<'dark' | 'light'>(() => loadStoredTheme());
+  const [textScale, setTextScale] = useState<'comfort' | 'large'>(() => {
+    try {
+      return localStorage.getItem('ergolab_tt_text_scale') === 'large' ? 'large' : 'comfort';
+    } catch {
+      return 'comfort';
+    }
+  });
+  const [collapsedPanels, setCollapsedPanels] = useState<{
+    athlete: boolean;
+    trial: boolean;
+    ghost: boolean;
+    hud: boolean;
+  }>(() => {
+    try {
+      const raw = localStorage.getItem('ergolab_tt_collapsed_panels');
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<{
+          athlete: boolean;
+          trial: boolean;
+          ghost: boolean;
+          hud: boolean;
+        }>;
+        return {
+          athlete: Boolean(parsed.athlete),
+          trial: Boolean(parsed.trial),
+          ghost: parsed.ghost ?? true,
+          hud: parsed.hud ?? true,
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return { athlete: false, trial: false, ghost: true, hud: true };
+  });
   const [labBranding, setLabBranding] = useState<LabBrandingConfig>(() => loadLabBranding());
   const [wingateCompanionUrl, setWingateCompanionUrl] = useState<string>(() =>
     loadCompanionWingateUrl()
@@ -455,6 +489,21 @@ export default function App() {
     document.documentElement.classList.toggle('dark', theme === 'dark');
     saveStoredTheme(theme);
   }, [theme]);
+  useEffect(() => {
+    document.documentElement.classList.toggle('text-scale-large', textScale === 'large');
+    try {
+      localStorage.setItem('ergolab_tt_text_scale', textScale);
+    } catch {
+      // ignore
+    }
+  }, [textScale]);
+  useEffect(() => {
+    try {
+      localStorage.setItem('ergolab_tt_collapsed_panels', JSON.stringify(collapsedPanels));
+    } catch {
+      // ignore
+    }
+  }, [collapsedPanels]);
   useEffect(() => saveStoredSubject(subject), [subject]);
   useEffect(() => saveStoredTrialConfig(trialConfig), [trialConfig]);
   useEffect(() => saveStoredHudVisibility(hudVisibility), [hudVisibility]);
@@ -917,11 +966,14 @@ export default function App() {
     if (testStateRef.current === 'running') return;
 
     const sub = subjectRef.current;
-    const hasIdentity = Boolean(sub.name.trim() || sub.subjectId.trim());
+    const hasIdentity = idOnlyModeRef.current
+      ? Boolean(sub.subjectId.trim())
+      : Boolean(sub.name.trim() || sub.subjectId.trim());
     const hasWeight = Number.isFinite(sub.weightKg) && sub.weightKg >= 30 && sub.weightKg <= 220;
     const hasHeight = Number.isFinite(sub.heightCm) && sub.heightCm >= 135 && sub.heightCm <= 220;
     if (!hasIdentity || !hasWeight || !hasHeight) {
       setStartAttemptedInvalid(true);
+      setCollapsedPanels((prev) => ({ ...prev, athlete: false }));
       setAthleteHudOpen(false);
       setView('console');
       window.setTimeout(() => {
@@ -2527,6 +2579,22 @@ export default function App() {
             </button>
             <button
               type="button"
+              onClick={() => setTextScale((s) => (s === 'comfort' ? 'large' : 'comfort'))}
+              className={`px-2 py-1 rounded border text-[11px] font-mono font-semibold transition-colors whitespace-nowrap ${
+                textScale === 'large'
+                  ? 'border-[#9B1B2B]/60 bg-[#9B1B2B]/12 text-[#9B1B2B] dark:text-[#E64559]'
+                  : 'border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#17171D] text-neutral-600 dark:text-neutral-300 hover:text-neutral-950 dark:hover:text-white'
+              }`}
+              title={
+                textScale === 'large'
+                  ? 'Large text active — click to switch back to standard laptop text size'
+                  : 'Increase interface text size for easier laptop or bench viewing'
+              }
+            >
+              {textScale === 'large' ? 'Aa+' : 'Aa'}
+            </button>
+            <button
+              type="button"
               onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
               className="p-1.5 rounded border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#17171D] text-neutral-600 dark:text-neutral-300 hover:text-neutral-950 dark:hover:text-white transition-colors"
               title="Toggle Light / Dark Theme"
@@ -2742,9 +2810,38 @@ export default function App() {
         )}
 
         {view === 'console' && (
-          <div className="grid grid-cols-1 xl:grid-cols-[380px_1fr] gap-5 items-start">
-            {/* LEFT COLUMN: Subject, Trial Configuration, Comparison & Athlete HUD Tick Boxes */}
-            <div className="space-y-4">
+          <div className="grid grid-cols-1 xl:grid-cols-[400px_1fr] gap-5 items-start">
+            {/* LEFT COLUMN: Collapsible Setup Sections (Athlete, Trial, Ghost Pacer, Rider HUD) */}
+            <div className="space-y-3">
+              {/* Compact Setup Panels Collapse / Expand All Bar */}
+              <div className="flex items-center justify-between px-1 text-[11px] font-mono text-neutral-500 dark:text-neutral-400">
+                <span>Setup Panels</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const anyExpanded =
+                      !collapsedPanels.athlete ||
+                      !collapsedPanels.trial ||
+                      !collapsedPanels.ghost ||
+                      !collapsedPanels.hud;
+                    setCollapsedPanels({
+                      athlete: anyExpanded,
+                      trial: anyExpanded,
+                      ghost: anyExpanded,
+                      hud: anyExpanded,
+                    });
+                  }}
+                  className="hover:text-neutral-900 dark:hover:text-white transition-colors underline-offset-2 hover:underline"
+                >
+                  {!collapsedPanels.athlete ||
+                  !collapsedPanels.trial ||
+                  !collapsedPanels.ghost ||
+                  !collapsedPanels.hud
+                    ? 'Collapse All'
+                    : 'Expand All'}
+                </button>
+              </div>
+
               {/* 1. Subject Profile Card */}
               <section
                 ref={athleteCardRef}
@@ -2755,47 +2852,82 @@ export default function App() {
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <h2 className="text-xs font-semibold uppercase tracking-wider text-neutral-500 dark:text-neutral-400">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCollapsedPanels((prev) => ({ ...prev, athlete: !prev.athlete }))
+                    }
+                    className="flex items-center gap-1.5 text-left group min-w-0"
+                    aria-expanded={!collapsedPanels.athlete}
+                  >
+                    {collapsedPanels.athlete ? (
+                      <ChevronDown className="w-3.5 h-3.5 text-neutral-400 group-hover:text-neutral-700 dark:group-hover:text-neutral-200 shrink-0" />
+                    ) : (
+                      <ChevronUp className="w-3.5 h-3.5 text-neutral-400 group-hover:text-neutral-700 dark:group-hover:text-neutral-200 shrink-0" />
+                    )}
+                    <h2 className="text-xs font-semibold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 group-hover:text-neutral-900 dark:group-hover:text-white transition-colors truncate">
                       Athlete Profile
                     </h2>
                     {missingRequiredFields.length > 0 && (
-                      <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-600 dark:text-rose-400">
+                      <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-600 dark:text-rose-400 shrink-0">
                         Required
                       </span>
                     )}
-                  </div>
-                  <div className="flex items-center gap-2">
+                  </button>
+                  <div className="flex items-center gap-2 shrink-0">
                     {rosterSavedNotice && (
                       <span className="text-[10.5px] font-mono text-emerald-600 dark:text-emerald-400">
                         {rosterSavedNotice}
                       </span>
                     )}
-                    <button
-                      type="button"
-                      disabled={testState === 'running'}
-                      onClick={handleClearNewAthlete}
-                      title="Clear fields for a new participant"
-                      className="inline-flex items-center gap-1 text-[11px] text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-200 disabled:opacity-40"
-                    >
-                      <UserPlus className="w-3 h-3" />
-                      New
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowResearcherMeta((v) => !v)}
-                      className="inline-flex items-center gap-1 text-[11px] text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-200"
-                    >
-                      {showResearcherMeta ? 'Hide Fit & Meta' : 'Bike Fit & Meta'}
-                      {showResearcherMeta ? (
-                        <ChevronUp className="w-3 h-3" />
-                      ) : (
-                        <ChevronDown className="w-3 h-3" />
-                      )}
-                    </button>
+                    {!collapsedPanels.athlete && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={testState === 'running'}
+                          onClick={handleClearNewAthlete}
+                          title="Clear fields for a new participant"
+                          className="inline-flex items-center gap-1 text-[11px] text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-200 disabled:opacity-40"
+                        >
+                          <UserPlus className="w-3 h-3" />
+                          New
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowResearcherMeta((v) => !v)}
+                          className="inline-flex items-center gap-1 text-[11px] text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-200"
+                        >
+                          {showResearcherMeta ? 'Hide Fit' : 'Bike Fit'}
+                          {showResearcherMeta ? (
+                            <ChevronUp className="w-3 h-3" />
+                          ) : (
+                            <ChevronDown className="w-3 h-3" />
+                          )}
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
 
+                {collapsedPanels.athlete && (
+                  <div className="text-[11px] font-mono text-neutral-600 dark:text-neutral-300 truncate pt-0.5">
+                    {missingRequiredFields.length > 0 ? (
+                      <span className="text-rose-600 dark:text-rose-400">
+                        Missing: {missingRequiredFields.join(', ')}
+                      </span>
+                    ) : (
+                      <>
+                        {subject.name || subject.subjectId || 'Participant'}
+                        {subject.visitCondition ? ` [${subject.visitCondition}]` : ''} ·{' '}
+                        {subject.weightKg.toFixed(1)} kg · {Math.round(subject.heightCm)} cm
+                        {idOnlyMode ? ' · ID-Only' : ''}
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {!collapsedPanels.athlete && (
+                  <>
                 {/* Saved Athlete Roster Picker */}
                 <div className="flex items-center gap-1.5">
                   <div className="relative flex-1 min-w-0">
@@ -3419,58 +3551,86 @@ export default function App() {
                     </div>
                   </div>
                 )}
+                  </>
+                )}
               </section>
 
               {/* 2. Time Trial Target & Course Setup Card */}
               <section className="rounded-lg bg-white dark:bg-[#141418] border border-neutral-200 dark:border-neutral-800 p-4 space-y-3.5">
                 <div className="flex items-center justify-between gap-2">
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 flex items-center gap-1.5">
-                    <Flag className="w-3.5 h-3.5 text-[#9B1B2B] dark:text-[#E64559]" />
-                    Time Trial Setup
-                  </h2>
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <input
-                      ref={protocolFileInputRef}
-                      type="file"
-                      accept="application/json,.json"
-                      onChange={handleImportProtocolFile}
-                      className="hidden"
-                    />
-                    <button
-                      type="button"
-                      disabled={testState === 'running'}
-                      onClick={() => protocolFileInputRef.current?.click()}
-                      title="Import a standardized lab protocol (.json) file (applies target, course, warm-up/cool-down, and HUD blinding settings)"
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-neutral-300 dark:border-neutral-700 text-[10.5px] font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40"
-                    >
-                      <Upload className="w-3 h-3" />
-                      Import
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleExportProtocolFile}
-                      title="Export current Time Trial protocol and HUD blinding settings as a shareable .json file"
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-neutral-300 dark:border-neutral-700 text-[10.5px] font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800"
-                    >
-                      <Download className="w-3 h-3" />
-                      Export
-                    </button>
-                    <button
-                      type="button"
-                      disabled={testState === 'running'}
-                      onClick={() => {
-                        setCustomProtocolName(trialConfig.name || getTrialTargetSummary(trialConfig));
-                        setSavingProtocolOpen((v) => !v);
-                      }}
-                      title="Save current Time Trial setup (target, course, warm-up, cool-down) as a reusable Lab Protocol"
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-neutral-300 dark:border-neutral-700 text-[10.5px] font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40"
-                    >
-                      <BookmarkPlus className="w-3 h-3 text-[#9B1B2B] dark:text-[#E64559]" />
-                      Save
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCollapsedPanels((prev) => ({ ...prev, trial: !prev.trial }))
+                    }
+                    className="flex items-center gap-1.5 text-left group min-w-0"
+                    aria-expanded={!collapsedPanels.trial}
+                  >
+                    {collapsedPanels.trial ? (
+                      <ChevronDown className="w-3.5 h-3.5 text-neutral-400 group-hover:text-neutral-700 dark:group-hover:text-neutral-200 shrink-0" />
+                    ) : (
+                      <ChevronUp className="w-3.5 h-3.5 text-neutral-400 group-hover:text-neutral-700 dark:group-hover:text-neutral-200 shrink-0" />
+                    )}
+                    <Flag className="w-3.5 h-3.5 text-[#9B1B2B] dark:text-[#E64559] shrink-0" />
+                    <h2 className="text-xs font-semibold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 group-hover:text-neutral-900 dark:group-hover:text-white transition-colors truncate">
+                      Time Trial Setup
+                    </h2>
+                  </button>
+                  {!collapsedPanels.trial && (
+                    <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                      <input
+                        ref={protocolFileInputRef}
+                        type="file"
+                        accept="application/json,.json"
+                        onChange={handleImportProtocolFile}
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        disabled={testState === 'running'}
+                        onClick={() => protocolFileInputRef.current?.click()}
+                        title="Import a standardized lab protocol (.json) file (applies target, course, warm-up/cool-down, and HUD blinding settings)"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-neutral-300 dark:border-neutral-700 text-[10.5px] font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40"
+                      >
+                        <Upload className="w-3 h-3" />
+                        Import
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleExportProtocolFile}
+                        title="Export current Time Trial protocol and HUD blinding settings as a shareable .json file"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-neutral-300 dark:border-neutral-700 text-[10.5px] font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                      >
+                        <Download className="w-3 h-3" />
+                        Export
+                      </button>
+                      <button
+                        type="button"
+                        disabled={testState === 'running'}
+                        onClick={() => {
+                          setCustomProtocolName(trialConfig.name || getTrialTargetSummary(trialConfig));
+                          setSavingProtocolOpen((v) => !v);
+                        }}
+                        title="Save current Time Trial setup (target, course, warm-up, cool-down) as a reusable Lab Protocol"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-neutral-300 dark:border-neutral-700 text-[10.5px] font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40"
+                      >
+                        <BookmarkPlus className="w-3 h-3 text-[#9B1B2B] dark:text-[#E64559]" />
+                        Save
+                      </button>
+                    </div>
+                  )}
                 </div>
 
+                {collapsedPanels.trial && (
+                  <div className="text-[11px] font-mono text-neutral-600 dark:text-neutral-300 truncate pt-0.5">
+                    {getTrialTargetSummary(trialConfig)} · {trialConfig.courseProfile}
+                    {trialConfig.includeWarmup ? ` · WU ${formatTrialClock(trialConfig.warmupDurationSec)}` : ''}
+                    {trialConfig.includeCooldown ? ` · CD ${formatTrialClock(trialConfig.cooldownDurationSec)}` : ''}
+                  </div>
+                )}
+
+                {!collapsedPanels.trial && (
+                  <>
                 {protocolFileNotice && (
                   <div
                     className={`rounded-md border px-2.5 py-1.5 text-[11px] flex items-center justify-between gap-2 ${
@@ -4191,17 +4351,47 @@ export default function App() {
                     )}
                   </div>
                 </div>
+                  </>
+                )}
               </section>
 
               {/* 3. Past Performance & 3D Ghost Pacer Comparison */}
               <section className="rounded-lg bg-white dark:bg-[#141418] border border-neutral-200 dark:border-neutral-800 p-4 space-y-3">
                 <div className="flex items-center justify-between gap-2">
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 flex items-center gap-1.5">
-                    <Layers className="w-3.5 h-3.5 text-cyan-500" />
-                    Past Performance / Ghost Pacer
-                  </h2>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCollapsedPanels((prev) => ({ ...prev, ghost: !prev.ghost }))
+                    }
+                    className="flex items-center gap-1.5 text-left group min-w-0 flex-1"
+                    aria-expanded={!collapsedPanels.ghost}
+                  >
+                    {collapsedPanels.ghost ? (
+                      <ChevronDown className="w-3.5 h-3.5 text-neutral-400 group-hover:text-neutral-700 dark:group-hover:text-neutral-200 shrink-0" />
+                    ) : (
+                      <ChevronUp className="w-3.5 h-3.5 text-neutral-400 group-hover:text-neutral-700 dark:group-hover:text-neutral-200 shrink-0" />
+                    )}
+                    <Layers className="w-3.5 h-3.5 text-cyan-500 shrink-0" />
+                    <h2 className="text-xs font-semibold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 group-hover:text-neutral-900 dark:group-hover:text-white transition-colors truncate">
+                      Past Performance / Ghost Pacer
+                    </h2>
+                  </button>
                 </div>
 
+                {collapsedPanels.ghost && (
+                  <div className="text-[11px] font-mono text-neutral-600 dark:text-neutral-300 truncate pt-0.5">
+                    {baselineMode === 'none'
+                      ? 'Off'
+                      : baselineMode === 'pacer'
+                        ? formatGhostPacerSummary(ghostPacerConfig, trialConfig, safeWeightKg)
+                        : baselineSession
+                          ? `Past Trial: ${baselineSession.subject.name || baselineSession.subject.subjectId} (${Math.round(baselineSession.ttAnalysis.meanPowerW)} W)`
+                          : 'Past Trial (none selected)'}
+                  </div>
+                )}
+
+                {!collapsedPanels.ghost && (
+                  <>
                 <div className="grid grid-cols-3 gap-1 p-1 rounded-md bg-neutral-100 dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 text-xs">
                   {(
                     [
@@ -4461,16 +4651,32 @@ export default function App() {
                     )}
                   </div>
                 )}
+                  </>
+                )}
               </section>
 
               {/* 4. Rider's HUD Visibility Tick Boxes & Screen Pop-Up Controls */}
               <section className="rounded-lg bg-white dark:bg-[#141418] border border-neutral-200 dark:border-neutral-800 p-4 space-y-3">
                 <div className="flex items-center justify-between gap-2">
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 flex items-center gap-1.5">
-                    <Eye className="w-3.5 h-3.5 text-[#F5A623]" />
-                    Rider HUD Display Options
-                  </h2>
-                  <div className="flex items-center gap-1.5 text-[10.5px]">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCollapsedPanels((prev) => ({ ...prev, hud: !prev.hud }))
+                    }
+                    className="flex items-center gap-1.5 text-left group min-w-0"
+                    aria-expanded={!collapsedPanels.hud}
+                  >
+                    {collapsedPanels.hud ? (
+                      <ChevronDown className="w-3.5 h-3.5 text-neutral-400 group-hover:text-neutral-700 dark:group-hover:text-neutral-200 shrink-0" />
+                    ) : (
+                      <ChevronUp className="w-3.5 h-3.5 text-neutral-400 group-hover:text-neutral-700 dark:group-hover:text-neutral-200 shrink-0" />
+                    )}
+                    <Eye className="w-3.5 h-3.5 text-[#F5A623] shrink-0" />
+                    <h2 className="text-xs font-semibold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 group-hover:text-neutral-900 dark:group-hover:text-white transition-colors truncate">
+                      Rider HUD Display Options
+                    </h2>
+                  </button>
+                  <div className="flex items-center gap-1.5 text-[10.5px] shrink-0">
                     <button
                       type="button"
                       onClick={() => applyHudPreset('full')}
@@ -4497,6 +4703,14 @@ export default function App() {
                   </div>
                 </div>
 
+                {collapsedPanels.hud && (
+                  <div className="text-[11px] font-mono text-neutral-600 dark:text-neutral-300 truncate pt-0.5">
+                    {summarizeHudCondition(hudVisibility)}
+                  </div>
+                )}
+
+                {!collapsedPanels.hud && (
+                  <>
                 {/* Tick Boxes Grid */}
                 <div className="grid grid-cols-2 gap-x-3 gap-y-2 text-xs">
                   <HudCheckbox
@@ -4599,6 +4813,8 @@ export default function App() {
                     </div>
                   )}
                 </div>
+                  </>
+                )}
               </section>
             </div>
 

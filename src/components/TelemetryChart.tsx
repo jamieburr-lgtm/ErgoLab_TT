@@ -1,4 +1,5 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Maximize2, Minimize2 } from 'lucide-react';
 import type {
   EventMarkerCategory,
   GearShiftEvent,
@@ -106,6 +107,21 @@ export const TelemetryChart: React.FC<TelemetryChartProps> = ({
   const [showMarkers, setShowMarkers] = useState(true);
   const [powerAxisPreset, setPowerAxisPreset] = useState<'auto' | 400 | 500 | 750 | 1000>('auto');
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  useEffect(() => {
+    if (!isFullscreen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsFullscreen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isFullscreen]);
 
   const visibleSamples = useMemo(() => {
     if (!sprintOnly) return samples;
@@ -113,10 +129,13 @@ export const TelemetryChart: React.FC<TelemetryChartProps> = ({
     return effortData.length > 0 ? effortData : samples;
   }, [samples, sprintOnly]);
 
-  const width = 960;
+  const latestSample = visibleSamples.length > 0 ? visibleSamples[visibleSamples.length - 1] : null;
+
+  const width = isFullscreen ? 1280 : 960;
+  const effectiveHeight = isFullscreen ? 560 : height;
   const pad = { top: 28, right: 64, bottom: 36, left: 62 };
   const plotW = width - pad.left - pad.right;
-  const plotH = height - pad.top - pad.bottom;
+  const plotH = effectiveHeight - pad.top - pad.bottom;
 
   const {
     minT,
@@ -393,9 +412,18 @@ export const TelemetryChart: React.FC<TelemetryChartProps> = ({
   const xTicks = Array.from({ length: xTicksCount + 1 }, (_, i) => minT + ((maxT - minT) * i) / xTicksCount);
 
   return (
-    <div className="bg-white dark:bg-[#141418] border border-neutral-200 dark:border-neutral-800 rounded-lg overflow-hidden">
+    <div
+      className={
+        isFullscreen
+          ? 'fixed inset-0 z-50 bg-white dark:bg-[#0E0E12] flex flex-col overflow-hidden'
+          : 'bg-white dark:bg-[#141418] border border-neutral-200 dark:border-neutral-800 rounded-lg overflow-hidden'
+      }
+      role={isFullscreen ? 'dialog' : undefined}
+      aria-modal={isFullscreen ? 'true' : undefined}
+      aria-label={isFullscreen ? `${title} Full Screen` : undefined}
+    >
       {/* Chart Header & Channel Toggles */}
-      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-neutral-200 dark:border-neutral-800">
+      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-neutral-200 dark:border-neutral-800 shrink-0">
         <div className="flex items-center gap-3 min-w-0">
           <h2 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100 whitespace-nowrap">
             {title}
@@ -483,15 +511,94 @@ export const TelemetryChart: React.FC<TelemetryChartProps> = ({
               {sprintOnly ? 'Trial Window' : 'Full Session'}
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => setIsFullscreen((v) => !v)}
+            title={isFullscreen ? 'Exit Full-Screen Graph (Esc)' : 'Expand Telemetry Graph Full Screen'}
+            className={`ml-1 inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 no-print ${
+              isFullscreen
+                ? 'bg-neutral-900 dark:bg-neutral-100 border-neutral-900 dark:border-neutral-100 text-white dark:text-neutral-950 font-semibold'
+                : 'border-neutral-200 dark:border-neutral-700 text-neutral-600 dark:text-neutral-300 hover:border-[#9B1B2B] hover:text-neutral-950 dark:hover:text-white'
+            }`}
+          >
+            {isFullscreen ? (
+              <>
+                <Minimize2 className="w-3.5 h-3.5" />
+                Exit Full Screen
+              </>
+            ) : (
+              <>
+                <Maximize2 className="w-3.5 h-3.5" />
+                Full Screen
+              </>
+            )}
+          </button>
         </div>
       </div>
 
+      {/* Live / Latest KPI Banner in Full-Screen Mode */}
+      {isFullscreen && latestSample && (
+        <div className="px-5 py-2.5 border-b border-neutral-200 dark:border-neutral-800 bg-neutral-50/80 dark:bg-[#131318] flex flex-wrap items-center justify-between gap-4 font-mono tabular-nums text-xs shrink-0">
+          <div className="flex flex-wrap items-center gap-x-6 gap-y-1">
+            <span>
+              <span className="text-neutral-500 mr-1.5">POWER</span>
+              <strong className="text-base text-[#9B1B2B] dark:text-[#E64559]">
+                {Math.round(latestSample.powerW)} W
+              </strong>
+              <span className="text-neutral-500 ml-1">
+                ({(latestSample.powerW / Math.max(1, weightKg)).toFixed(2)} W/kg)
+              </span>
+            </span>
+            <span>
+              <span className="text-neutral-500 mr-1.5">SPEED</span>
+              <strong className="text-base text-emerald-600 dark:text-emerald-400">
+                {latestSample.speedKph.toFixed(1)} km/h
+              </strong>
+            </span>
+            <span>
+              <span className="text-neutral-500 mr-1.5">CADENCE</span>
+              <strong className="text-base text-amber-600 dark:text-[#F5A623]">
+                {latestSample.cadenceRpm.toFixed(0)} RPM
+              </strong>
+            </span>
+            <span>
+              <span className="text-neutral-500 mr-1.5">HR</span>
+              <strong className="text-base text-sky-600 dark:text-sky-400">
+                {latestSample.heartRateBpm > 0 ? `${latestSample.heartRateBpm} BPM` : '—'}
+              </strong>
+            </span>
+            <span>
+              <span className="text-neutral-500 mr-1.5">GEAR</span>
+              <strong className="text-neutral-900 dark:text-white">
+                G{latestSample.gearIndex} ({latestSample.gearLabel})
+              </strong>
+            </span>
+          </div>
+          <div className="flex items-center gap-4 text-neutral-500 dark:text-neutral-400">
+            <span>{latestSample.distanceKm.toFixed(2)} km</span>
+            <span>{latestSample.cumulativeWorkKj.toFixed(1)} kJ</span>
+            <span>{formatAxisTime(sprintOnly ? latestSample.elapsedSec - minT : latestSample.elapsedSec)}</span>
+          </div>
+        </div>
+      )}
+
       {/* SVG Oscilloscope Canvas */}
-      <div className="relative select-none px-2 py-2">
+      <div
+        className={
+          isFullscreen
+            ? 'relative select-none flex-1 min-h-0 flex flex-col px-4 py-3'
+            : 'relative select-none px-2 py-2'
+        }
+      >
         <svg
           ref={svgRef}
-          viewBox={`0 0 ${width} ${height}`}
-          className="w-full h-auto cursor-crosshair block"
+          viewBox={`0 0 ${width} ${effectiveHeight}`}
+          preserveAspectRatio="xMidYMid meet"
+          className={
+            isFullscreen
+              ? 'w-full flex-1 min-h-0 cursor-crosshair block'
+              : 'w-full h-auto cursor-crosshair block'
+          }
           onMouseMove={handlePointerMove}
           onMouseLeave={() => setHoverIdx(null)}
           role="img"
