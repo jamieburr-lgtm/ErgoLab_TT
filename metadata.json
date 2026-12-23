@@ -1,0 +1,8 @@
+{
+  "name": "ErgoLab TT",
+  "description": "Offline-capable aerobic performance test controller and real-time telemetry analyzer for Wahoo KICKR Bike, Lode, and Velotron ergometers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
