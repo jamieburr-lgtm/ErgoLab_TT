@@ -227,7 +227,8 @@ export const AthleteHudModal: React.FC<AthleteHudModalProps> = ({
       trialConfig.baseGradePct,
       totalDistKm,
       96,
-      trialConfig.rollingUndulationScale ?? 1.0
+      trialConfig.rollingUndulationScale ?? 1.0,
+      trialConfig.customCourse
     );
     let minElev = Infinity;
     let maxElev = -Infinity;
@@ -246,6 +247,7 @@ export const AthleteHudModal: React.FC<AthleteHudModalProps> = ({
     trialConfig.courseProfile,
     trialConfig.baseGradePct,
     trialConfig.rollingUndulationScale,
+    trialConfig.customCourse,
     trialConfig.targetMode,
     trialConfig.targetDistanceKm,
     trialConfig.targetDurationSec,
@@ -308,6 +310,7 @@ export const AthleteHudModal: React.FC<AthleteHudModalProps> = ({
               percentComplete={percentComplete}
               routeEnvironment={routeEnvironment}
               courseProfile={isFlatErgStage ? 'flat' : trialConfig.courseProfile}
+              customCourse={isFlatErgStage ? null : trialConfig.customCourse}
               baseGradePct={isFlatErgStage ? 0 : trialConfig.baseGradePct}
               rollingUndulationScale={trialConfig.rollingUndulationScale ?? 1.0}
               finishDistanceRemainingM={finishDistanceRemainingM}

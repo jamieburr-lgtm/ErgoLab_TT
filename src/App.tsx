@@ -87,6 +87,7 @@ import {
   analyzeTimeTrialSession,
   buildTimeTrialStages,
   checkMilestonePopupTrigger,
+  computeAirDensityKgM3,
   computeRoadSpeedKph,
   computeTelemetryQualitySummary,
   computeTrialProgressPct,
@@ -94,9 +95,11 @@ import {
   exportProtocolConfigToJSON,
   exportTimeTrialSessionToCSV,
   exportTimeTrialSessionToJSON,
+  formatAmbientConditionsSummary,
   formatGhostPacerSummary,
   formatRpeScaleLabel,
   formatTrialClock,
+  gearAndGradeToTorqueNm,
   getCourseGradePct,
   getGearByIndex,
   getRpeKeypadValues,
@@ -106,6 +109,16 @@ import {
   sampleCourseElevationProfile,
   simulateGhostFinishDurationSec,
 } from './utils/timeTrialPhysics';
+import {
+  parseGpxCourseFile,
+  parseGradientSegmentsText,
+} from './utils/gpxCourseParser';
+import {
+  deleteSessionFromDb,
+  loadAllSessionsFromDb,
+  putSessionToDb,
+  putSessionsBulkToDb,
+} from './utils/sessionDb';
 import {
   autoSaveSessionToLabFolder,
   isLabFolderSyncSupported,
@@ -120,7 +133,6 @@ import {
   loadStoredCustomProtocols,
   loadStoredHudVisibility,
   loadStoredPedalCheck,
-  loadStoredSessions,
   loadStoredSubject,
   loadStoredTheme,
   loadStoredTorqueVerification,
@@ -130,7 +142,6 @@ import {
   saveStoredCustomProtocols,
   saveStoredHudVisibility,
   saveStoredPedalCheck,
-  saveStoredSessions,
   saveStoredSubject,
   saveStoredTheme,
   saveStoredTorqueVerification,
@@ -159,7 +170,7 @@ import {
 } from './utils/labBranding';
 import {
   clearTrialCheckpoint,
-  loadTrialCheckpoint,
+  loadTrialCheckpointAsync,
   saveTrialCheckpoint,
   type TrialCheckpoint,
 } from './utils/trialCheckpoint';
@@ -344,10 +355,31 @@ export default function App() {
   const [showBorgKeypad, setShowBorgKeypad] = useState(false);
   const firedRpePromptsRef = useRef<Set<string>>(new Set());
 
-  // Mid-trial crash recovery checkpoint & interactive course profile hover state
-  const [recoverableCheckpoint, setRecoverableCheckpoint] = useState<TrialCheckpoint | null>(() =>
-    loadTrialCheckpoint()
+  // Study Protocol Lock ("Freeze Config" across multi-visit studies)
+  const [protocolLocked, setProtocolLocked] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('ergolab_tt_protocol_locked') === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  // Progressive-disclosure toggles for advanced optional lab settings (collapsed by default)
+  const [showAmbientEditor, setShowAmbientEditor] = useState(false);
+  const [showGhostDeceptionEditor, setShowGhostDeceptionEditor] = useState(false);
+  const [showCustomSegmentsEditor, setShowCustomSegmentsEditor] = useState(false);
+  const [customSegmentsDraft, setCustomSegmentsDraft] = useState(
+    '0, 0\n2.5, 1.5\n5.0, 4.5\n7.0, -2.0\n10.0, 0.5'
   );
+  const [customCourseNameDraft, setCustomCourseNameDraft] = useState('Custom Lab Course');
+  const [customCourseNotice, setCustomCourseNotice] = useState<{
+    tone: 'ok' | 'warn';
+    text: string;
+  } | null>(null);
+  const gpxFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Mid-trial crash recovery checkpoint (loaded asynchronously from IndexedDB) & course hover state
+  const [recoverableCheckpoint, setRecoverableCheckpoint] = useState<TrialCheckpoint | null>(null);
   const [hoveredCourseIdx, setHoveredCourseIdx] = useState<number | null>(null);
 
   // Active Screen Pop-up State (e.g. "90% DONE", "1 km TO GO")
@@ -406,12 +438,10 @@ export default function App() {
   const [liveAvgPowerW, setLiveAvgPowerW] = useState<number>(0);
   const [liveAvgSpeedKph, setLiveAvgSpeedKph] = useState<number>(0);
 
-  // Archive & Selected Analysis Session
-  const [sessions, setSessions] = useState<RecordedSession[]>(() => loadStoredSessions());
-  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(() => {
-    const existing = loadStoredSessions();
-    return existing.length > 0 ? existing[0].id : null;
-  });
+  // Archive & Selected Analysis Session (hydrated asynchronously from IndexedDB with legacy migration)
+  const [sessions, setSessions] = useState<RecordedSession[]>([]);
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const [storageEngine, setStorageEngine] = useState<'IndexedDB' | 'localStorage'>('IndexedDB');
 
   // High-frequency refs for 20 Hz simulation/recording loop
   const ergometerRef = useRef<ErgometerManager | null>(null);
@@ -509,12 +539,36 @@ export default function App() {
   useEffect(() => saveStoredHudVisibility(hudVisibility), [hudVisibility]);
   useEffect(() => saveStoredCalibration(calibration), [calibration]);
   useEffect(() => saveLabBranding(labBranding), [labBranding]);
-  useEffect(() => saveStoredSessions(sessions), [sessions]);
   useEffect(() => saveStoredAthleteRoster(athleteRoster), [athleteRoster]);
   useEffect(() => saveStoredCustomProtocols(customProtocols), [customProtocols]);
   useEffect(() => {
+    try {
+      localStorage.setItem('ergolab_tt_protocol_locked', protocolLocked ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, [protocolLocked]);
+  useEffect(() => {
     labAudio.setEnabled(audioEnabled);
   }, [audioEnabled]);
+
+  // Hydrate recorded sessions & live crash-recovery checkpoint from IndexedDB on mount
+  useEffect(() => {
+    let active = true;
+    void loadAllSessionsFromDb().then(({ sessions: loaded, engine }) => {
+      if (!active) return;
+      setStorageEngine(engine);
+      setSessions(loaded);
+      setSelectedSessionId((prev) => prev ?? (loaded.length > 0 ? loaded[0].id : null));
+    });
+    void loadTrialCheckpointAsync().then((cp) => {
+      if (!active || !cp) return;
+      setRecoverableCheckpoint(cp);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Monitor browser tab focus loss / background timer throttling during active trials
   useEffect(() => {
@@ -556,12 +610,14 @@ export default function App() {
         const cfg = trialConfigRef.current;
         const sub = subjectRef.current;
         const safeKg = sub.weightKg >= 30 && sub.weightKg <= 220 ? sub.weightKg : 74;
+        const rho = computeAirDensityKgM3(cfg.ambientConditions);
         const modeledSpeedKph = computeRoadSpeedKph(
           reading.powerW,
           safeKg,
           gradePctRef.current,
           cfg.cdaM2,
-          cfg.crr
+          cfg.crr,
+          rho
         );
         const enriched: ErgometerLiveReading = {
           ...reading,
@@ -664,13 +720,14 @@ export default function App() {
     []
   );
 
-  // Immediately reflect Rider Weight, Course Terrain, Base Grade, and CdA changes in grade display & ergometer load
+  // Immediately reflect Rider Weight, Course Terrain, Base Grade, Custom GPX, and CdA changes in grade display & ergometer load
   useEffect(() => {
     const nextGrade = getCourseGradePct(
       trialConfig.courseProfile,
       trialConfig.baseGradePct,
       distanceKmRef.current,
-      trialConfig.rollingUndulationScale ?? 1.0
+      trialConfig.rollingUndulationScale ?? 1.0,
+      trialConfig.customCourse
     );
     gradePctRef.current = nextGrade;
     lastGradeSentRef.current = nextGrade;
@@ -703,6 +760,7 @@ export default function App() {
     trialConfig.courseProfile,
     trialConfig.baseGradePct,
     trialConfig.rollingUndulationScale,
+    trialConfig.customCourse,
     trialConfig.cdaM2,
     trialConfig.crr,
     subject.weightKg,
@@ -839,11 +897,15 @@ export default function App() {
           tabHiddenCountRef.current,
           tabHiddenDurationMsRef.current
         );
+        const ghostScale = ghostPacerConfigRef.current.scalePct ?? 100;
+        const ghostAlias = ghostPacerConfigRef.current.displayAlias?.trim();
         const ghostPacerSummary =
           baselineModeRef.current === 'pacer'
             ? formatGhostPacerSummary(ghostPacerConfigRef.current, cfg, safeKg)
             : baselineModeRef.current === 'session' && baselineSessionIdRef.current
-              ? `Past Trial (${baselineSessionIdRef.current})`
+              ? `Past Trial (${baselineSessionIdRef.current})${
+                  ghostScale !== 100 ? ` · Scale ${ghostScale}%` : ''
+                }${ghostAlias ? ` · HUD Alias "${ghostAlias}"` : ''}`
               : 'Off';
 
         const newSession: RecordedSession = {
@@ -881,6 +943,7 @@ export default function App() {
 
         setSessions((prev) => [newSession, ...prev]);
         setSelectedSessionId(newSession.id);
+        void putSessionToDb(newSession);
 
         if (labFolderHandleRef.current) {
           void autoSaveSessionToLabFolder(labFolderHandleRef.current, newSession).then((res) => {
@@ -932,7 +995,8 @@ export default function App() {
           trialConfigRef.current.courseProfile,
           trialConfigRef.current.baseGradePct,
           0,
-          trialConfigRef.current.rollingUndulationScale ?? 1.0
+          trialConfigRef.current.rollingUndulationScale ?? 1.0,
+          trialConfigRef.current.customCourse
         );
         lastGradeSentRef.current = gradePctRef.current;
         setTrialElapsedSec(0);
@@ -1032,7 +1096,8 @@ export default function App() {
       trialConfigRef.current.courseProfile,
       trialConfigRef.current.baseGradePct,
       0,
-      trialConfigRef.current.rollingUndulationScale ?? 1.0
+      trialConfigRef.current.rollingUndulationScale ?? 1.0,
+      trialConfigRef.current.customCourse
     );
     lastGradeSentRef.current = gradePctRef.current;
 
@@ -1106,12 +1171,13 @@ export default function App() {
         );
         percentCompleteRef.current = pct;
 
-        // Dynamic rolling / climb road grade calculation
+        // Dynamic rolling / climb / custom GPX road grade calculation
         const nextGrade = getCourseGradePct(
           cfg.courseProfile,
           cfg.baseGradePct,
           distanceKmRef.current,
-          cfg.rollingUndulationScale ?? 1.0
+          cfg.rollingUndulationScale ?? 1.0,
+          cfg.customCourse
         );
         gradePctRef.current = nextGrade;
         if (Math.abs(nextGrade - lastGradeSentRef.current) >= 0.2) {
@@ -1200,6 +1266,28 @@ export default function App() {
           currentSeq !== undefined && reading.timestampMs > 0
             ? Math.max(0, Math.round(performance.now() - reading.timestampMs))
             : 0;
+        const safeKg =
+          subjectRef.current.weightKg >= 30 && subjectRef.current.weightKg <= 220
+            ? subjectRef.current.weightKg
+            : 74;
+        const rho = computeAirDensityKgM3(cfg.ambientConditions);
+        const modeledTargetTorqueNm =
+          st.loadMode === 'sim-geared' || st.type === 'timetrial'
+            ? gearAndGradeToTorqueNm(
+                g.index,
+                gradePctRef.current,
+                reading.cadenceRpm,
+                safeKg,
+                cfg.cdaM2,
+                rho
+              )
+            : undefined;
+        const commandedWatts =
+          typeof reading.commandedWatts === 'number' && Number.isFinite(reading.commandedWatts)
+            ? Number(reading.commandedWatts.toFixed(1))
+            : st.loadMode === 'fixed-watts' && st.targetWatts > 0
+              ? Number(st.targetWatts.toFixed(1))
+              : undefined;
         const sample: TelemetrySample = {
           timestampMs: tickNow,
           elapsedSec: Number(totalElapsedSec.toFixed(3)),
@@ -1218,6 +1306,8 @@ export default function App() {
           gearLabel: g.label,
           gradePct: Number(gradePctRef.current.toFixed(1)),
           percentComplete: Number(percentCompleteRef.current.toFixed(2)),
+          commandedWatts,
+          targetTorqueNm: modeledTargetTorqueNm,
           isNewPacket,
           packetAgeMs,
         };
@@ -1257,7 +1347,8 @@ export default function App() {
       trialConfigRef.current.courseProfile,
       trialConfigRef.current.baseGradePct,
       0,
-      trialConfigRef.current.rollingUndulationScale ?? 1.0
+      trialConfigRef.current.rollingUndulationScale ?? 1.0,
+      trialConfigRef.current.customCourse
     );
     gradePctRef.current = startGrade;
     lastGradeSentRef.current = startGrade;
@@ -1425,6 +1516,7 @@ export default function App() {
     };
     setSessions((prev) => [recoveredSession, ...prev]);
     setSelectedSessionId(recoveredSession.id);
+    void putSessionToDb(recoveredSession);
     clearTrialCheckpoint();
     setRecoverableCheckpoint(null);
     setView('analysis');
@@ -1487,7 +1579,11 @@ export default function App() {
       distanceKm,
       workKj,
       liveReading.powerW,
-      liveReading.speedKph
+      liveReading.speedKph,
+      {
+        scalePct: ghostPacerConfig.scalePct ?? 100,
+        displayAlias: ghostPacerConfig.displayAlias,
+      }
     );
   }, [
     baselineMode,
@@ -1504,7 +1600,9 @@ export default function App() {
 
   const ghostResolvedPreview = useMemo(() => {
     const safeKg = subject.weightKg >= 30 && subject.weightKg <= 220 ? subject.weightKg : 74;
-    const baseW = resolveGhostBasePowerW(ghostPacerConfig, trialConfig, safeKg);
+    const rawBaseW = resolveGhostBasePowerW(ghostPacerConfig, trialConfig, safeKg);
+    const scaleFrac = Math.max(0.75, Math.min(1.25, (ghostPacerConfig.scalePct ?? 100) / 100));
+    const baseW = rawBaseW * scaleFrac;
     const estFinishSec = simulateGhostFinishDurationSec(baseW, ghostPacerConfig, trialConfig, safeKg);
     return {
       baseW,
@@ -1940,10 +2038,10 @@ export default function App() {
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) {
         return;
       }
-      if (e.key === 'ArrowUp' || e.key === '+' || e.key === '=') {
+      if (e.key === 'ArrowUp' || e.key === '+' || e.key === '=' || e.key === ']') {
         e.preventDefault();
         handleShiftUp();
-      } else if (e.key === 'ArrowDown' || e.key === '-' || e.key === '_') {
+      } else if (e.key === 'ArrowDown' || e.key === '-' || e.key === '_' || e.key === '[') {
         e.preventDefault();
         handleShiftDown();
       } else if (e.code === 'Space' && view === 'console') {
@@ -1956,6 +2054,12 @@ export default function App() {
       } else if (e.code === 'KeyM') {
         e.preventDefault();
         setAudioEnabled((a) => !a);
+      } else if (e.code === 'KeyR' && view === 'console' && testStateRef.current === 'running') {
+        e.preventDefault();
+        setShowBorgKeypad((v) => !v);
+      } else if (e.code === 'KeyL' && view === 'console' && testStateRef.current === 'running') {
+        e.preventDefault();
+        handleAddEventMarker('lactate', 'Blood Lactate');
       } else if (e.code === 'KeyE' && view === 'console' && testStateRef.current === 'running') {
         e.preventDefault();
         handleAddEventMarker('note', 'Event Marker');
@@ -1986,7 +2090,12 @@ export default function App() {
   const handleUpdateSessionSubject = useCallback(
     (sessionId: string, updatedSubject: SubjectProfile) => {
       setSessions((prev) =>
-        prev.map((s) => (s.id === sessionId ? { ...s, subject: updatedSubject } : s))
+        prev.map((s) => {
+          if (s.id !== sessionId) return s;
+          const updated = { ...s, subject: updatedSubject };
+          void putSessionToDb(updated);
+          return updated;
+        })
       );
     },
     []
@@ -1995,6 +2104,7 @@ export default function App() {
   const handleDeleteSession = useCallback(
     (sessionId: string) => {
       setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      void deleteSessionFromDb(sessionId);
       if (selectedSessionId === sessionId) {
         setSelectedSessionId(null);
       }
@@ -2006,11 +2116,73 @@ export default function App() {
     setSessions((prev) => {
       const existingIds = new Set(prev.map((s) => s.id));
       const fresh = imported.filter((s) => !existingIds.has(s.id));
+      if (fresh.length > 0) {
+        void putSessionsBulkToDb(fresh);
+      }
       return [...fresh, ...prev].sort(
         (a, b) => new Date(b.createdAtIso).getTime() - new Date(a.createdAtIso).getTime()
       );
     });
   }, []);
+
+  const handleImportGpxFile = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const baseName = file.name.replace(/\.gpx$/i, '');
+      const { course, error } = parseGpxCourseFile(text, baseName);
+      if (!course || error) {
+        setCustomCourseNotice({ tone: 'warn', text: error || 'Could not parse GPX file.' });
+        return;
+      }
+      setTrialConfig((prev) => ({
+        ...prev,
+        courseProfile: 'custom',
+        customCourse: course,
+        ...(prev.targetMode === 'distance'
+          ? {
+              targetDistanceKm: Number(Math.max(0.5, Math.min(200, course.totalDistanceKm)).toFixed(1)),
+              name: `${course.name} (${course.totalDistanceKm.toFixed(1)} km)`,
+            }
+          : {}),
+      }));
+      setCustomCourseNameDraft(course.name);
+      setCustomCourseNotice({
+        tone: 'ok',
+        text: `Loaded "${course.name}" (${course.totalDistanceKm.toFixed(1)} km · +${course.elevationGainM} m gain)`,
+      });
+    } catch {
+      setCustomCourseNotice({ tone: 'warn', text: 'Failed to read GPX file.' });
+    }
+  }, []);
+
+  const handleApplyCustomSegments = useCallback(() => {
+    const { course, error } = parseGradientSegmentsText(
+      customSegmentsDraft,
+      customCourseNameDraft
+    );
+    if (!course || error) {
+      setCustomCourseNotice({ tone: 'warn', text: error || 'Invalid segment table.' });
+      return;
+    }
+    setTrialConfig((prev) => ({
+      ...prev,
+      courseProfile: 'custom',
+      customCourse: course,
+      ...(prev.targetMode === 'distance'
+        ? {
+            targetDistanceKm: Number(Math.max(0.5, Math.min(200, course.totalDistanceKm)).toFixed(1)),
+          }
+        : {}),
+    }));
+    setShowCustomSegmentsEditor(false);
+    setCustomCourseNotice({
+      tone: 'ok',
+      text: `Applied "${course.name}" (${course.totalDistanceKm.toFixed(1)} km · +${course.elevationGainM} m)`,
+    });
+  }, [customSegmentsDraft, customCourseNameDraft]);
 
   const handleQuickPreset = (presetConfig: Partial<TimeTrialConfig>) => {
     setTrialConfig((prev) => ({
@@ -2753,7 +2925,9 @@ export default function App() {
                   ) : postTrialBanner.autoSaveError ? (
                     <>Folder auto-save notice: {postTrialBanner.autoSaveError} — export manually below.</>
                   ) : (
-                    <>Saved in browser storage. Export CSV/JSON or link a local Lab Folder to protect research data.</>
+                    <>
+                      Saved offline ({storageEngine}). Export CSV/JSON or link a local Lab Folder for study backup.
+                    </>
                   )}
                 </div>
               </div>
@@ -2813,33 +2987,55 @@ export default function App() {
           <div className="grid grid-cols-1 xl:grid-cols-[400px_1fr] gap-5 items-start">
             {/* LEFT COLUMN: Collapsible Setup Sections (Athlete, Trial, Ghost Pacer, Rider HUD) */}
             <div className="space-y-3">
-              {/* Compact Setup Panels Collapse / Expand All Bar */}
-              <div className="flex items-center justify-between px-1 text-[11px] font-mono text-neutral-500 dark:text-neutral-400">
+              {/* Compact Setup Panels Bar: Study Protocol Lock + Collapse / Expand All */}
+              <div className="flex items-center justify-between gap-2 px-1 text-[11px] font-mono text-neutral-500 dark:text-neutral-400">
                 <span>Setup Panels</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const anyExpanded =
-                      !collapsedPanels.athlete ||
-                      !collapsedPanels.trial ||
-                      !collapsedPanels.ghost ||
-                      !collapsedPanels.hud;
-                    setCollapsedPanels({
-                      athlete: anyExpanded,
-                      trial: anyExpanded,
-                      ghost: anyExpanded,
-                      hud: anyExpanded,
-                    });
-                  }}
-                  className="hover:text-neutral-900 dark:hover:text-white transition-colors underline-offset-2 hover:underline"
-                >
-                  {!collapsedPanels.athlete ||
-                  !collapsedPanels.trial ||
-                  !collapsedPanels.ghost ||
-                  !collapsedPanels.hud
-                    ? 'Collapse All'
-                    : 'Expand All'}
-                </button>
+                <div className="flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setProtocolLocked((v) => !v)}
+                    title="Freeze Time Trial Setup, Ghost Pacer, and HUD Display settings across multi-visit study runs"
+                    className={`inline-flex items-center gap-1 transition-colors ${
+                      protocolLocked
+                        ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                        : 'hover:text-neutral-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {protocolLocked ? (
+                      <Lock className="w-3 h-3 shrink-0" />
+                    ) : (
+                      <Unlock className="w-3 h-3 shrink-0" />
+                    )}
+                    <span>{protocolLocked ? 'Protocol Locked' : 'Lock Protocol'}</span>
+                  </button>
+                  <span aria-hidden="true" className="text-neutral-300 dark:text-neutral-700">
+                    ·
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const anyExpanded =
+                        !collapsedPanels.athlete ||
+                        !collapsedPanels.trial ||
+                        !collapsedPanels.ghost ||
+                        !collapsedPanels.hud;
+                      setCollapsedPanels({
+                        athlete: anyExpanded,
+                        trial: anyExpanded,
+                        ghost: anyExpanded,
+                        hud: anyExpanded,
+                      });
+                    }}
+                    className="hover:text-neutral-900 dark:hover:text-white transition-colors underline-offset-2 hover:underline"
+                  >
+                    {!collapsedPanels.athlete ||
+                    !collapsedPanels.trial ||
+                    !collapsedPanels.ghost ||
+                    !collapsedPanels.hud
+                      ? 'Collapse All'
+                      : 'Expand All'}
+                  </button>
+                </div>
               </div>
 
               {/* 1. Subject Profile Card */}
@@ -3623,14 +3819,17 @@ export default function App() {
 
                 {collapsedPanels.trial && (
                   <div className="text-[11px] font-mono text-neutral-600 dark:text-neutral-300 truncate pt-0.5">
-                    {getTrialTargetSummary(trialConfig)} · {trialConfig.courseProfile}
+                    {getTrialTargetSummary(trialConfig)} ·{' '}
+                    {trialConfig.courseProfile === 'custom' && trialConfig.customCourse
+                      ? trialConfig.customCourse.name
+                      : trialConfig.courseProfile}
                     {trialConfig.includeWarmup ? ` · WU ${formatTrialClock(trialConfig.warmupDurationSec)}` : ''}
                     {trialConfig.includeCooldown ? ` · CD ${formatTrialClock(trialConfig.cooldownDurationSec)}` : ''}
                   </div>
                 )}
 
                 {!collapsedPanels.trial && (
-                  <>
+                  <fieldset disabled={protocolLocked} className="space-y-3 disabled:opacity-70">
                 {protocolFileNotice && (
                   <div
                     className={`rounded-md border px-2.5 py-1.5 text-[11px] flex items-center justify-between gap-2 ${
@@ -3904,9 +4103,86 @@ export default function App() {
                       <option value="flat">Flat TT Course</option>
                       <option value="rolling">Rolling Hills</option>
                       <option value="climb">Mountain Climb</option>
+                      <option value="custom">Custom / GPX Route</option>
                     </select>
                   </div>
                 </div>
+
+                {/* Custom / GPX Route Import (only shown when Custom / GPX Route is selected) */}
+                {trialConfig.courseProfile === 'custom' && (
+                  <div className="rounded border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900/60 px-2.5 py-2 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-neutral-700 dark:text-neutral-200 truncate">
+                        {trialConfig.customCourse
+                          ? `${trialConfig.customCourse.name} (${trialConfig.customCourse.totalDistanceKm.toFixed(1)} km · +${trialConfig.customCourse.elevationGainM} m)`
+                          : 'No custom route loaded'}
+                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <input
+                          ref={gpxFileInputRef}
+                          type="file"
+                          accept=".gpx,application/gpx+xml,application/xml,text/xml"
+                          onChange={(e) => void handleImportGpxFile(e)}
+                          className="hidden"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => gpxFileInputRef.current?.click()}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#9B1B2B] hover:bg-[#821624] text-white text-[10.5px] font-semibold transition-colors"
+                        >
+                          <Upload className="w-3 h-3" />
+                          Import .GPX
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowCustomSegmentsEditor((v) => !v)}
+                          className="px-2 py-0.5 rounded border border-neutral-300 dark:border-neutral-700 text-[10.5px] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                        >
+                          {showCustomSegmentsEditor ? 'Close Table' : 'km/Grade Table'}
+                        </button>
+                      </div>
+                    </div>
+                    {customCourseNotice && (
+                      <div
+                        className={`text-[10.5px] font-mono ${
+                          customCourseNotice.tone === 'ok'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-amber-700 dark:text-amber-400'
+                        }`}
+                      >
+                        {customCourseNotice.text}
+                      </div>
+                    )}
+                    {showCustomSegmentsEditor && (
+                      <div className="space-y-1.5 pt-1 border-t border-neutral-200 dark:border-neutral-800">
+                        <input
+                          type="text"
+                          value={customCourseNameDraft}
+                          onChange={(e) => setCustomCourseNameDraft(e.target.value)}
+                          placeholder="Course name"
+                          className="w-full px-2 py-1 text-xs rounded border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-950"
+                        />
+                        <textarea
+                          rows={4}
+                          value={customSegmentsDraft}
+                          onChange={(e) => setCustomSegmentsDraft(e.target.value)}
+                          placeholder="0, 0&#10;2.5, 2.0&#10;5.0, 4.5&#10;10.0, 0"
+                          className="w-full px-2 py-1 text-[11px] font-mono rounded border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-950"
+                        />
+                        <div className="flex items-center justify-between gap-2 text-[10px] text-neutral-500">
+                          <span>One point per line: distance_km, grade_%</span>
+                          <button
+                            type="button"
+                            onClick={handleApplyCustomSegments}
+                            className="px-2.5 py-1 rounded bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900 font-semibold text-[10.5px]"
+                          >
+                            Apply Route
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Base Grade, CdA & 3D World */}
                 <div className="grid grid-cols-3 gap-2">
@@ -3919,6 +4195,7 @@ export default function App() {
                       min={-4}
                       max={12}
                       fallback={0}
+                      disabled={trialConfig.courseProfile === 'custom'}
                       value={trialConfig.baseGradePct}
                       onChange={(val) => {
                         if (val === undefined) return;
@@ -3927,7 +4204,7 @@ export default function App() {
                           baseGradePct: val,
                         }));
                       }}
-                      className="w-full px-2 py-1 text-xs font-mono rounded border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-900"
+                      className="w-full px-2 py-1 text-xs font-mono rounded border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-900 disabled:opacity-45"
                     />
                   </div>
                   <div>
@@ -4055,7 +4332,8 @@ export default function App() {
                     trialConfig.baseGradePct,
                     previewDistKm,
                     72,
-                    trialConfig.rollingUndulationScale ?? 1.0
+                    trialConfig.rollingUndulationScale ?? 1.0,
+                    trialConfig.customCourse
                   );
                   let crestCount = 0;
                   for (let i = 1; i < pts.length - 1; i++) {
@@ -4350,8 +4628,137 @@ export default function App() {
                       </div>
                     )}
                   </div>
+
+                  {/* Collapsible Optional Ambient Lab Conditions (Temp / RH / Pressure) */}
+                  <div className="pt-2 border-t border-neutral-200 dark:border-neutral-800 space-y-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowAmbientEditor((v) => !v)}
+                      className="w-full flex items-center justify-between gap-2 text-left text-[11px] text-neutral-600 dark:text-neutral-300 hover:text-neutral-900 dark:hover:text-white transition-colors"
+                    >
+                      <span className="inline-flex items-center gap-1.5 font-medium">
+                        {showAmbientEditor ? (
+                          <ChevronUp className="w-3 h-3 text-neutral-400" />
+                        ) : (
+                          <ChevronDown className="w-3 h-3 text-neutral-400" />
+                        )}
+                        Ambient Lab Conditions
+                      </span>
+                      <span className="font-mono text-[10px] text-neutral-500 truncate">
+                        {trialConfig.ambientConditions &&
+                        (trialConfig.ambientConditions.tempC != null ||
+                          trialConfig.ambientConditions.humidityPct != null ||
+                          trialConfig.ambientConditions.pressureHpa != null)
+                          ? formatAmbientConditionsSummary(trialConfig.ambientConditions)
+                          : 'Optional'}
+                      </span>
+                    </button>
+                    {showAmbientEditor && (
+                      <div className="space-y-2 pt-0.5">
+                        <div className="grid grid-cols-3 gap-2">
+                          <div>
+                            <label className="block text-[10px] text-neutral-500 mb-0.5">
+                              Temp (°C)
+                            </label>
+                            <NumericInput
+                              aria-label="Ambient temperature in degrees Celsius"
+                              allowEmpty
+                              step={0.5}
+                              decimals={1}
+                              min={-5}
+                              max={50}
+                              value={trialConfig.ambientConditions?.tempC ?? undefined}
+                              onChange={(val) =>
+                                setTrialConfig((prev) => ({
+                                  ...prev,
+                                  ambientConditions: {
+                                    ...prev.ambientConditions,
+                                    tempC: val ?? null,
+                                  },
+                                }))
+                              }
+                              placeholder="20.0"
+                              className="w-full px-2 py-1 text-xs font-mono tabular-nums rounded border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-900"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-neutral-500 mb-0.5">
+                              RH (%)
+                            </label>
+                            <NumericInput
+                              aria-label="Ambient relative humidity percentage"
+                              allowEmpty
+                              step={1}
+                              decimals={0}
+                              min={0}
+                              max={100}
+                              value={trialConfig.ambientConditions?.humidityPct ?? undefined}
+                              onChange={(val) =>
+                                setTrialConfig((prev) => ({
+                                  ...prev,
+                                  ambientConditions: {
+                                    ...prev.ambientConditions,
+                                    humidityPct: val ?? null,
+                                  },
+                                }))
+                              }
+                              placeholder="45"
+                              className="w-full px-2 py-1 text-xs font-mono tabular-nums rounded border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-900"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-neutral-500 mb-0.5">
+                              Press (hPa)
+                            </label>
+                            <NumericInput
+                              aria-label="Ambient barometric pressure in hPa"
+                              allowEmpty
+                              step={1}
+                              decimals={1}
+                              min={600}
+                              max={1060}
+                              value={trialConfig.ambientConditions?.pressureHpa ?? undefined}
+                              onChange={(val) =>
+                                setTrialConfig((prev) => ({
+                                  ...prev,
+                                  ambientConditions: {
+                                    ...prev.ambientConditions,
+                                    pressureHpa: val ?? null,
+                                  },
+                                }))
+                              }
+                              placeholder="1013.2"
+                              className="w-full px-2 py-1 text-xs font-mono tabular-nums rounded border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-900"
+                            />
+                          </div>
+                        </div>
+                        <label className="flex items-center justify-between gap-2 text-[10.5px] text-neutral-600 dark:text-neutral-400 cursor-pointer">
+                          <span className="inline-flex items-center gap-1.5">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(trialConfig.ambientConditions?.useAmbientAirDensity)}
+                              onChange={(e) =>
+                                setTrialConfig((prev) => ({
+                                  ...prev,
+                                  ambientConditions: {
+                                    ...prev.ambientConditions,
+                                    useAmbientAirDensity: e.target.checked,
+                                  },
+                                }))
+                              }
+                              className="rounded border-neutral-400 accent-[#9B1B2B]"
+                            />
+                            Apply ambient air density (ρ) to aero drag
+                          </span>
+                          <span className="font-mono text-[10px]">
+                            {computeAirDensityKgM3(trialConfig.ambientConditions).toFixed(3)} kg/m³
+                          </span>
+                        </label>
+                      </div>
+                    )}
+                  </div>
                 </div>
-                  </>
+                  </fieldset>
                 )}
               </section>
 
@@ -4391,7 +4798,7 @@ export default function App() {
                 )}
 
                 {!collapsedPanels.ghost && (
-                  <>
+                  <fieldset disabled={protocolLocked} className="space-y-3 disabled:opacity-70">
                 <div className="grid grid-cols-3 gap-1 p-1 rounded-md bg-neutral-100 dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 text-xs">
                   {(
                     [
@@ -4651,7 +5058,85 @@ export default function App() {
                     )}
                   </div>
                 )}
-                  </>
+                {baselineMode !== 'none' && (
+                  <div className="pt-2 border-t border-neutral-200 dark:border-neutral-800 space-y-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowGhostDeceptionEditor((v) => !v)}
+                      className="w-full flex items-center justify-between gap-2 text-left text-[11px] text-neutral-600 dark:text-neutral-300 hover:text-neutral-900 dark:hover:text-white transition-colors"
+                    >
+                      <span className="inline-flex items-center gap-1.5 font-medium">
+                        {showGhostDeceptionEditor ? (
+                          <ChevronUp className="w-3 h-3 text-neutral-400" />
+                        ) : (
+                          <ChevronDown className="w-3 h-3 text-neutral-400" />
+                        )}
+                        Study Blinding / Offset
+                      </span>
+                      <span className="font-mono text-[10px] text-neutral-500">
+                        {(ghostPacerConfig.scalePct ?? 100) !== 100 ||
+                        ghostPacerConfig.displayAlias?.trim()
+                          ? `${ghostPacerConfig.scalePct ?? 100}%${
+                              ghostPacerConfig.displayAlias?.trim()
+                                ? ` · "${ghostPacerConfig.displayAlias.trim()}"`
+                                : ''
+                            }`
+                          : '100% (True)'}
+                      </span>
+                    </button>
+                    {showGhostDeceptionEditor && (
+                      <div className="space-y-2 pt-0.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="text-[11px] text-neutral-600 dark:text-neutral-300">
+                            Ghost Pace Scale (%)
+                          </label>
+                          <div className="flex items-center gap-1.5">
+                            <NumericInput
+                              aria-label="Ghost pace scale percentage"
+                              step={1}
+                              decimals={0}
+                              min={75}
+                              max={125}
+                              fallback={100}
+                              value={ghostPacerConfig.scalePct ?? 100}
+                              onChange={(val) => {
+                                if (val === undefined) return;
+                                setGhostPacerConfig((prev) => ({
+                                  ...prev,
+                                  scalePct: Math.round(val),
+                                }));
+                              }}
+                              className="w-16 px-2 py-1 text-xs font-mono tabular-nums text-right rounded border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-900"
+                            />
+                            <span className="text-xs font-mono text-neutral-500">%</span>
+                          </div>
+                        </div>
+                        <div className="space-y-1">
+                          <label className="block text-[10.5px] text-neutral-500 dark:text-neutral-400">
+                            Athlete HUD Label Alias (hides % offset from athlete)
+                          </label>
+                          <input
+                            type="text"
+                            maxLength={40}
+                            value={ghostPacerConfig.displayAlias ?? ''}
+                            onChange={(e) =>
+                              setGhostPacerConfig((prev) => ({
+                                ...prev,
+                                displayAlias: e.target.value,
+                              }))
+                            }
+                            placeholder='e.g. "Your Baseline"'
+                            className="w-full px-2 py-1 text-xs rounded border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-900"
+                          />
+                        </div>
+                        <p className="text-[10px] text-neutral-500 leading-snug">
+                          Both the true scale % and displayed HUD alias are logged automatically in CSV &amp; JSON exports.
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                )}
+                  </fieldset>
                 )}
               </section>
 
@@ -4679,24 +5164,27 @@ export default function App() {
                   <div className="flex items-center gap-1.5 text-[10.5px] shrink-0">
                     <button
                       type="button"
+                      disabled={protocolLocked}
                       onClick={() => applyHudPreset('full')}
-                      className="text-neutral-500 hover:text-neutral-900 dark:hover:text-white underline-offset-2 hover:underline"
+                      className="text-neutral-500 hover:text-neutral-900 dark:hover:text-white underline-offset-2 hover:underline disabled:opacity-40"
                     >
                       All
                     </button>
                     <span className="text-neutral-400">·</span>
                     <button
                       type="button"
+                      disabled={protocolLocked}
                       onClick={() => applyHudPreset('blind-power')}
-                      className="text-neutral-500 hover:text-neutral-900 dark:hover:text-white underline-offset-2 hover:underline"
+                      className="text-neutral-500 hover:text-neutral-900 dark:hover:text-white underline-offset-2 hover:underline disabled:opacity-40"
                     >
                       No Power
                     </button>
                     <span className="text-neutral-400">·</span>
                     <button
                       type="button"
+                      disabled={protocolLocked}
                       onClick={() => applyHudPreset('minimal')}
-                      className="text-neutral-500 hover:text-neutral-900 dark:hover:text-white underline-offset-2 hover:underline"
+                      className="text-neutral-500 hover:text-neutral-900 dark:hover:text-white underline-offset-2 hover:underline disabled:opacity-40"
                     >
                       Blinded
                     </button>
@@ -4710,7 +5198,7 @@ export default function App() {
                 )}
 
                 {!collapsedPanels.hud && (
-                  <>
+                  <fieldset disabled={protocolLocked} className="space-y-3 disabled:opacity-70">
                 {/* Tick Boxes Grid */}
                 <div className="grid grid-cols-2 gap-x-3 gap-y-2 text-xs">
                   <HudCheckbox
@@ -4813,7 +5301,7 @@ export default function App() {
                     </div>
                   )}
                 </div>
-                  </>
+                  </fieldset>
                 )}
               </section>
             </div>
@@ -5232,7 +5720,7 @@ export default function App() {
                       Researcher Event Markers
                     </span>
                     <span className="text-[10.5px] font-mono text-neutral-400">
-                      ({eventMarkers.length} logged · Hidden from Athlete HUD · Shortcut: E)
+                      ({eventMarkers.length} logged · Hidden from Athlete HUD · Keys: R RPE · L Lactate · E Note)
                     </span>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -5549,6 +6037,7 @@ export default function App() {
           <SessionsArchive
             sessions={sessions}
             selectedSessionId={selectedSession?.id ?? null}
+            storageEngine={storageEngine}
             onSelectSession={(id) => {
               setSelectedSessionId(id);
               setView('analysis');
@@ -5563,8 +6052,8 @@ export default function App() {
       <footer className="border-t border-neutral-200 dark:border-neutral-800/80 bg-white/70 dark:bg-[#0E0E12] py-3 px-4 sm:px-6 text-[11px] text-neutral-500 dark:text-neutral-400 no-print">
         <div className="max-w-[1440px] mx-auto flex flex-wrap items-center justify-between gap-2">
           <span>
-            ErgoLab TT · Offline Time Trial Ergometer &amp; 3D Telemetry Suite · Shortcuts: ↑/↓ Gear
-            · Space Start/Skip · E Event Marker · F 3D HUD · M Mute
+            ErgoLab TT · Offline Time Trial Ergometer &amp; 3D Telemetry Suite · Keys: ↑/↓ or [/] Gear
+            · Space Start/Skip · R RPE · L Lactate · E Note · F 3D HUD · M Mute
           </span>
           <div className="flex items-center gap-3">
             <button

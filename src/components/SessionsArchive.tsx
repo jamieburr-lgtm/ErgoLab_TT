@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   BarChart3,
@@ -18,11 +18,17 @@ import {
   exportTimeTrialSessionToJSON,
   formatTrialClock,
 } from '../utils/timeTrialPhysics';
+import {
+  formatStorageBytes,
+  getStorageDiagnostics,
+  type StorageDiagnostics,
+} from '../utils/sessionDb';
 import { trackEvent } from '../utils/analytics';
 
 interface SessionsArchiveProps {
   sessions: RecordedSession[];
   selectedSessionId: string | null;
+  storageEngine?: 'IndexedDB' | 'localStorage';
   onSelectSession: (id: string) => void;
   onDeleteSession: (id: string) => void;
   onImportSessions: (imported: RecordedSession[]) => void;
@@ -31,16 +37,28 @@ interface SessionsArchiveProps {
 export const SessionsArchive: React.FC<SessionsArchiveProps> = ({
   sessions,
   selectedSessionId,
+  storageEngine = 'IndexedDB',
   onSelectSession,
   onDeleteSession,
   onImportSessions,
 }) => {
   const [query, setQuery] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [storageDiag, setStorageDiag] = useState<StorageDiagnostics | null>(null);
   const [importNotice, setImportNotice] = useState<{ tone: 'ok' | 'warn'; text: string } | null>(
     null
   );
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void getStorageDiagnostics(sessions.length).then((d) => {
+      if (active) setStorageDiag(d);
+    });
+    return () => {
+      active = false;
+    };
+  }, [sessions.length]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -153,6 +171,11 @@ export const SessionsArchive: React.FC<SessionsArchiveProps> = ({
           </div>
           <span className="text-xs font-mono text-neutral-500 tabular-nums whitespace-nowrap">
             {filtered.length} / {sessions.length} trials
+            <span aria-hidden="true" className="mx-1.5 opacity-50">
+              ·
+            </span>
+            {storageDiag?.engine || storageEngine}
+            {storageDiag?.usedBytes != null ? ` (${formatStorageBytes(storageDiag.usedBytes)})` : ''}
           </span>
         </div>
 

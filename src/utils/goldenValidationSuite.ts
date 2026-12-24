@@ -6,14 +6,17 @@ import type {
 } from '../types/ergometer';
 import {
   analyzeTimeTrialSession,
+  computeAirDensityKgM3,
   computeRoadSpeedKph,
   DEFAULT_GHOST_PACER_CONFIG,
+  evaluateGhostComparison,
   evaluateGhostInstantPowerW,
   getCourseElevationM,
   getCourseGradePct,
   resolveGhostBasePowerW,
   simulateGhostFinishDurationSec,
 } from './timeTrialPhysics';
+import { parseGradientSegmentsText } from './gpxCourseParser';
 import { SOFTWARE_ATTRIBUTION_LINE, SOFTWARE_VERSION } from './labBranding';
 
 export interface GoldenCheckItem {
@@ -321,6 +324,76 @@ export function runGoldenValidationSuite(): GoldenValidationReport {
     actual: `${solvedDur.toFixed(1)} s (${solvedWatts.toFixed(1)} W)`,
     tolerance: '±1.5 s',
     passed: approxEqual(solvedDur, 900, 1.5),
+  });
+
+  // Suite 4: Ambient Air Density, Custom Course Interpolation & Deception Offset
+  const rhoSea = computeAirDensityKgM3({
+    tempC: 15,
+    humidityPct: 0,
+    pressureHpa: 1013.25,
+    useAmbientAirDensity: true,
+  });
+  const rhoAlt = computeAirDensityKgM3({
+    tempC: 25,
+    humidityPct: 50,
+    pressureHpa: 840,
+    useAmbientAirDensity: true,
+  });
+  const spdSea = computeRoadSpeedKph(250, 75, 0, 0.28, 0.004, rhoSea);
+  const spdAlt = computeRoadSpeedKph(250, 75, 0, 0.28, 0.004, rhoAlt);
+  checks.push({
+    id: 'ambient-air-density',
+    suite: 'Ref #4: Lab Extensions',
+    metric: 'Humid Air Density & Aero Speed',
+    expected: '1.225 kg/m³ ISA; faster at 840 hPa',
+    actual: `${rhoSea.toFixed(3)} → ${rhoAlt.toFixed(3)} kg/m³ (${spdSea.toFixed(1)} → ${spdAlt.toFixed(1)} km/h)`,
+    tolerance: '±0.005 kg/m³ & spdAlt > spdSea',
+    passed: approxEqual(rhoSea, 1.225, 0.005) && rhoAlt < 1.0 && spdAlt > spdSea + 1.5,
+  });
+
+  const { course: segCourse } = parseGradientSegmentsText('0, 0\n2, 4\n4, 4', 'Step Climb');
+  const midGrade = segCourse ? getCourseGradePct('custom', 0, 3, 1.0, segCourse) : NaN;
+  const endElev = segCourse ? getCourseElevationM('custom', 0, 4, 1.0, segCourse) : NaN;
+  checks.push({
+    id: 'custom-course-interp',
+    suite: 'Ref #4: Lab Extensions',
+    metric: 'Custom Route Grade & Elevation',
+    expected: '4.0% @ 3 km · 120.0 m @ 4 km',
+    actual: `${midGrade.toFixed(1)}% · ${endElev.toFixed(1)} m`,
+    tolerance: '±0.1% / ±0.5 m',
+    passed: approxEqual(midGrade, 4.0, 0.1) && approxEqual(endElev, 120.0, 0.5),
+  });
+
+  const ghostDeception = evaluateGhostComparison(
+    null,
+    {
+      ...DEFAULT_GHOST_PACER_CONFIG,
+      inputMode: 'watts',
+      targetWatts: 250,
+      scalePct: 104,
+      displayAlias: 'Your Baseline',
+    },
+    flat.config,
+    75,
+    300,
+    3.2,
+    75,
+    250,
+    38.45
+  );
+  checks.push({
+    id: 'ghost-deception-alias',
+    suite: 'Ref #4: Lab Extensions',
+    metric: 'Deception Scale (+4%) & HUD Alias',
+    expected: '260 W ghost · HUD "Your Baseline"',
+    actual: ghostDeception
+      ? `${ghostDeception.ghostPowerW} W · "${ghostDeception.baselineLabel}"`
+      : 'null',
+    tolerance: 'exact alias & ±1 W',
+    passed:
+      Boolean(ghostDeception) &&
+      ghostDeception?.baselineLabel === 'Your Baseline' &&
+      approxEqual(ghostDeception?.ghostPowerW ?? 0, 260, 1),
   });
 
   const passedCount = checks.filter((c) => c.passed).length;

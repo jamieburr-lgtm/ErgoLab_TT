@@ -1,6 +1,8 @@
 import type {
   ActiveMilestonePopup,
+  AmbientConditions,
   CourseProfileId,
+  CustomCourseProfile,
   GearShiftEvent,
   GearSpec,
   GhostComparisonLive,
@@ -19,6 +21,7 @@ import type {
 } from '../types/ergometer';
 import { loadLabBranding, SOFTWARE_ATTRIBUTION_LINE, SOFTWARE_VERSION } from './labBranding';
 import { trackEvent } from './analytics';
+import { evaluateCustomCourseAtDistance } from './gpxCourseParser';
 
 export const DEFAULT_GHOST_PACER_CONFIG: GhostPacerConfig = {
   inputMode: 'watts',
@@ -27,6 +30,8 @@ export const DEFAULT_GHOST_PACER_CONFIG: GhostPacerConfig = {
   targetFinishSec: 960,
   pacingProfile: 'even',
   intensityPct: 10,
+  scalePct: 100,
+  displayAlias: '',
 };
 
 export const GHOST_PACING_PROFILES: Array<{
@@ -107,14 +112,66 @@ export function getGearByIndex(index: number): GearSpec {
 }
 
 /**
+ * Computes humid air density ρ (kg/m³) from lab temperature (°C), relative humidity (%),
+ * and barometric pressure (hPa). Defaults to ISA sea-level standard (1.225 kg/m³) when
+ * ambient-adjusted air density is disabled or required readings are missing.
+ */
+export function computeAirDensityKgM3(ambient?: AmbientConditions | null): number {
+  if (!ambient || !ambient.useAmbientAirDensity) return AIR_DENSITY_KG_M3;
+  const tempC = typeof ambient.tempC === 'number' && Number.isFinite(ambient.tempC) ? ambient.tempC : 20;
+  const rhPct =
+    typeof ambient.humidityPct === 'number' && Number.isFinite(ambient.humidityPct)
+      ? Math.max(0, Math.min(100, ambient.humidityPct))
+      : 45;
+  const pressureHpa =
+    typeof ambient.pressureHpa === 'number' && Number.isFinite(ambient.pressureHpa)
+      ? Math.max(550, Math.min(1080, ambient.pressureHpa))
+      : 1013.25;
+
+  const tempK = Math.max(240, tempC + 273.15);
+  const pTotalPa = pressureHpa * 100;
+  // Tetens saturation vapor pressure (Pa)
+  const pSatPa = 610.78 * Math.exp((17.27 * tempC) / (tempC + 237.3));
+  const pVaporPa = (rhPct / 100) * pSatPa;
+  const pDryPa = Math.max(1000, pTotalPa - pVaporPa);
+  const R_DRY = 287.058;
+  const R_VAPOR = 461.495;
+  const rho = pDryPa / (R_DRY * tempK) + pVaporPa / (R_VAPOR * tempK);
+  return Number(Math.max(0.65, Math.min(1.55, rho)).toFixed(4));
+}
+
+export function formatAmbientConditionsSummary(ambient?: AmbientConditions | null): string {
+  if (!ambient) return 'Not recorded (std ρ 1.225 kg/m³)';
+  const parts: string[] = [];
+  if (typeof ambient.tempC === 'number' && Number.isFinite(ambient.tempC)) {
+    parts.push(`${ambient.tempC.toFixed(1)} °C`);
+  }
+  if (typeof ambient.humidityPct === 'number' && Number.isFinite(ambient.humidityPct)) {
+    parts.push(`${Math.round(ambient.humidityPct)}% RH`);
+  }
+  if (typeof ambient.pressureHpa === 'number' && Number.isFinite(ambient.pressureHpa)) {
+    parts.push(`${ambient.pressureHpa.toFixed(1)} hPa`);
+  }
+  const rho = computeAirDensityKgM3(ambient);
+  const rhoLabel = ambient.useAmbientAirDensity
+    ? `ρ=${rho.toFixed(3)} kg/m³ (ambient)`
+    : 'ρ=1.225 kg/m³ (std)';
+  return parts.length > 0 ? `${parts.join(' · ')} · ${rhoLabel}` : `Not recorded (${rhoLabel})`;
+}
+
+/**
  * Computes road gradient (%) at a given distance along the virtual course profile.
  */
 export function getCourseGradePct(
   courseProfile: CourseProfileId,
   baseGradePct: number,
   distanceKm: number,
-  rollingUndulationScale = 1.0
+  rollingUndulationScale = 1.0,
+  customCourse?: CustomCourseProfile | null
 ): number {
+  if (courseProfile === 'custom' && customCourse && customCourse.points.length >= 2) {
+    return evaluateCustomCourseAtDistance(customCourse, distanceKm).gradePct;
+  }
   if (courseProfile === 'flat') {
     return Number(baseGradePct.toFixed(1));
   }
@@ -141,8 +198,12 @@ export function getCourseElevationM(
   courseProfile: CourseProfileId,
   baseGradePct: number,
   distanceKm: number,
-  rollingUndulationScale = 1.0
+  rollingUndulationScale = 1.0,
+  customCourse?: CustomCourseProfile | null
 ): number {
+  if (courseProfile === 'custom' && customCourse && customCourse.points.length >= 2) {
+    return evaluateCustomCourseAtDistance(customCourse, distanceKm).elevationM;
+  }
   if (courseProfile === 'flat') {
     return 10 * baseGradePct * distanceKm;
   }
@@ -173,16 +234,31 @@ export interface ElevationPoint {
 
 /**
  * Integrates getCourseGradePct across the course distance to produce an elevation profile
- * (meters of elevation gain/loss) for visual verification of Flat, Rolling Hills, and Climb courses.
+ * (meters of elevation gain/loss) for visual verification of Flat, Rolling Hills, Climb, and Custom GPX courses.
  */
 export function sampleCourseElevationProfile(
   courseProfile: CourseProfileId,
   baseGradePct: number,
   totalDistanceKm: number,
   steps = 48,
-  rollingUndulationScale = 1.0
+  rollingUndulationScale = 1.0,
+  customCourse?: CustomCourseProfile | null
 ): ElevationPoint[] {
   const safeDist = Math.max(1, totalDistanceKm || 10);
+  if (courseProfile === 'custom' && customCourse && customCourse.points.length >= 2) {
+    const pts: ElevationPoint[] = [];
+    const dxKm = safeDist / steps;
+    for (let i = 0; i <= steps; i++) {
+      const dKm = i * dxKm;
+      const sample = evaluateCustomCourseAtDistance(customCourse, dKm);
+      pts.push({
+        distanceKm: Number(dKm.toFixed(2)),
+        elevationM: Number(sample.elevationM.toFixed(1)),
+        gradePct: sample.gradePct,
+      });
+    }
+    return pts;
+  }
   const pts: ElevationPoint[] = [];
   let elevM = 0;
   const dxKm = safeDist / steps;
@@ -205,8 +281,7 @@ export function sampleCourseElevationProfile(
 
 /**
  * Solves steady-state road cycling velocity (km/h) from mechanical power (W), rider mass,
- * aerodynamic CdA, rolling resistance Crr, and road gradient using Newton-Raphson on the
- * cubic power-balance equation:
+ * aerodynamic CdA, rolling resistance Crr, road gradient, and air density ρ using Newton-Raphson on:
  *   P * drivetrainEff = v * (F_gravity + F_rolling + 0.5 * rho * CdA * v^2)
  */
 export function computeRoadSpeedKph(
@@ -214,7 +289,8 @@ export function computeRoadSpeedKph(
   riderWeightKg: number,
   gradePct = 0,
   cdaM2 = 0.28,
-  crr = 0.004
+  crr = 0.004,
+  airDensityKgM3 = AIR_DENSITY_KG_M3
 ): number {
   const safePower = Math.max(0, powerW);
   if (safePower < 2 && gradePct >= -0.4) return 0;
@@ -225,7 +301,8 @@ export function computeRoadSpeedKph(
   const fGravity = totalMassKg * GRAVITY * Math.sin(slopeAngle);
   const fRolling = totalMassKg * GRAVITY * Math.cos(slopeAngle) * crr;
   const fLinear = fGravity + fRolling;
-  const kAero = 0.5 * AIR_DENSITY_KG_M3 * Math.max(0.18, Math.min(0.55, cdaM2));
+  const safeRho = Math.max(0.65, Math.min(1.55, airDensityKgM3 || AIR_DENSITY_KG_M3));
+  const kAero = 0.5 * safeRho * Math.max(0.18, Math.min(0.55, cdaM2));
   const effectivePower = safePower * 0.975; // 2.5% drivetrain efficiency
 
   // Guaranteed positive-slope starting guess even on steep descents where fLinear < 0
@@ -255,7 +332,8 @@ export function gearAndGradeToTorqueNm(
   gradePct: number,
   cadenceRpm: number,
   riderWeightKg: number,
-  cdaM2 = 0.28
+  cdaM2 = 0.28,
+  airDensityKgM3 = AIR_DENSITY_KG_M3
 ): number {
   const gear = getGearByIndex(gearIndex);
   const wheelRps = (Math.max(25, cadenceRpm) / 60) * gear.ratio;
@@ -264,7 +342,8 @@ export function gearAndGradeToTorqueNm(
   const grade = gradePct / 100;
   const fGravity = totalMassKg * GRAVITY * Math.sin(Math.atan(grade));
   const fRolling = totalMassKg * GRAVITY * 0.004;
-  const fAero = 0.5 * AIR_DENSITY_KG_M3 * cdaM2 * wheelSpeedMps * wheelSpeedMps;
+  const safeRho = Math.max(0.65, Math.min(1.55, airDensityKgM3 || AIR_DENSITY_KG_M3));
+  const fAero = 0.5 * safeRho * cdaM2 * wheelSpeedMps * wheelSpeedMps;
   const resistiveForceN = Math.max(14, fGravity + fRolling + fAero);
   // Crank torque = Force_at_wheel * (development / 2π)
   const torqueNm = (resistiveForceN * gear.developmentM) / (2 * Math.PI);
@@ -449,11 +528,18 @@ export function simulateGhostFinishDurationSec(
   const steps = 60;
   const dxKm = targetKm / steps;
   const undul = trialConfig.rollingUndulationScale ?? 1.0;
+  const rho = computeAirDensityKgM3(trialConfig.ambientConditions);
   let totalSec = 0;
   for (let i = 0; i < steps; i++) {
     const midKm = (i + 0.5) * dxKm;
     const progressFrac = midKm / targetKm;
-    const g = getCourseGradePct(trialConfig.courseProfile, trialConfig.baseGradePct, midKm, undul);
+    const g = getCourseGradePct(
+      trialConfig.courseProfile,
+      trialConfig.baseGradePct,
+      midKm,
+      undul,
+      trialConfig.customCourse
+    );
     const w = evaluateGhostInstantPowerW(
       basePowerW,
       progressFrac,
@@ -464,7 +550,7 @@ export function simulateGhostFinishDurationSec(
     );
     const spdKph = Math.max(
       4,
-      computeRoadSpeedKph(w, riderWeightKg, g, trialConfig.cdaM2, trialConfig.crr)
+      computeRoadSpeedKph(w, riderWeightKg, g, trialConfig.cdaM2, trialConfig.crr, rho)
     );
     totalSec += (dxKm / spdKph) * 3600;
   }
@@ -508,24 +594,31 @@ export function formatGhostPacerSummary(
   riderWeightKg: number
 ): string {
   const baseW = resolveGhostBasePowerW(pacerConfig, trialConfig, riderWeightKg);
+  const scalePct = Number.isFinite(pacerConfig.scalePct) ? Number(pacerConfig.scalePct) : 100;
+  const effectiveW = baseW * (scalePct / 100);
   const profMeta =
     GHOST_PACING_PROFILES.find((p) => p.id === pacerConfig.pacingProfile) ?? GHOST_PACING_PROFILES[0];
   const targetStr =
     pacerConfig.inputMode === 'wkg'
-      ? `${pacerConfig.targetWkg.toFixed(2)} W/kg (${Math.round(baseW)} W)`
+      ? `${pacerConfig.targetWkg.toFixed(2)} W/kg (${Math.round(effectiveW)} W)`
       : pacerConfig.inputMode === 'finish-time' && trialConfig.targetMode !== 'time'
-        ? `Target ${formatTrialClock(pacerConfig.targetFinishSec)} (~${Math.round(baseW)} W)`
-        : `${Math.round(baseW)} W`;
+        ? `Target ${formatTrialClock(pacerConfig.targetFinishSec)} (~${Math.round(effectiveW)} W)`
+        : `${Math.round(effectiveW)} W`;
   const profStr =
     pacerConfig.pacingProfile === 'even'
       ? 'Even'
       : `${profMeta.shortLabel} ±${Math.round(pacerConfig.intensityPct)}%`;
-  return `${targetStr} · ${profStr}`;
+  const offsetStr = scalePct !== 100 ? ` · Scale ${scalePct}%` : '';
+  const aliasStr = pacerConfig.displayAlias?.trim()
+    ? ` · HUD Alias "${pacerConfig.displayAlias.trim()}"`
+    : '';
+  return `${targetStr} · ${profStr}${offsetStr}${aliasStr}`;
 }
 
 /**
  * Evaluates live comparison against either a prior RecordedSession or a configurable synthetic pacer.
- * Aligns on elapsed Time Trial seconds so the 3D Ghost Rider races directly alongside the athlete!
+ * Supports deception / blinding studies via optional `scalePct` (e.g., 102% = +2% faster ghost)
+ * and `displayAlias` (custom HUD label that hides the true manipulation from the athlete).
  */
 export function evaluateGhostComparison(
   baselineSession: RecordedSession | null,
@@ -536,11 +629,23 @@ export function evaluateGhostComparison(
   riderDistanceKm: number,
   riderWorkKj: number,
   riderPowerW: number,
-  riderSpeedKph: number
+  riderSpeedKph: number,
+  deceptionOptions?: { scalePct?: number; displayAlias?: string }
 ): GhostComparisonLive | null {
   if (!baselineSession && !syntheticPacer) {
     return null;
   }
+
+  const rawScale =
+    deceptionOptions?.scalePct ??
+    (typeof syntheticPacer === 'object' && syntheticPacer ? syntheticPacer.scalePct : 100) ??
+    100;
+  const scaleFrac = Math.max(0.75, Math.min(1.25, rawScale / 100));
+  const customAlias = (
+    deceptionOptions?.displayAlias ??
+    (typeof syntheticPacer === 'object' && syntheticPacer ? syntheticPacer.displayAlias : '') ??
+    ''
+  ).trim();
 
   if (baselineSession) {
     const ttSamples = baselineSession.samples.filter((s) => s.stageType === 'timetrial');
@@ -550,7 +655,9 @@ export function evaluateGhostComparison(
     const t0 = source[0].elapsedSec;
     const d0 = source[0].distanceKm || 0;
     const w0 = source[0].cumulativeWorkKj || 0;
-    const targetT = t0 + trialElapsedSec;
+    // Scaling elapsed lookup time by scaleFrac reproduces the exact classic TT deception paradigm:
+    // e.g., scalePct = 102% rides the exact baseline course & pacing shape 2% faster.
+    const targetT = t0 + trialElapsedSec * scaleFrac;
 
     // Binary search for sample at targetT
     let lo = 0;
@@ -567,9 +674,9 @@ export function evaluateGhostComparison(
     const alpha = Math.max(0, Math.min(1, (targetT - prev.elapsedSec) / span));
 
     const ghostDistKm = (prev.distanceKm - d0) + ((cur.distanceKm - prev.distanceKm) * alpha);
-    const ghostWorkKj = (prev.cumulativeWorkKj - w0) + ((cur.cumulativeWorkKj - prev.cumulativeWorkKj) * alpha);
-    const ghostPowerW = prev.powerW + (cur.powerW - prev.powerW) * alpha;
-    const ghostSpeedKph = prev.speedKph + (cur.speedKph - prev.speedKph) * alpha;
+    const ghostWorkKj = ((prev.cumulativeWorkKj - w0) + ((cur.cumulativeWorkKj - prev.cumulativeWorkKj) * alpha));
+    const ghostPowerW = (prev.powerW + (cur.powerW - prev.powerW) * alpha) * scaleFrac;
+    const ghostSpeedKph = (prev.speedKph + (cur.speedKph - prev.speedKph) * alpha) * scaleFrac;
     const ghostCadenceRpm = prev.cadenceRpm + (cur.cadenceRpm - prev.cadenceRpm) * alpha;
 
     const distanceDeltaM = (riderDistanceKm - ghostDistKm) * 1000;
@@ -585,7 +692,7 @@ export function evaluateGhostComparison(
     const dateLabel = new Date(baselineSession.createdAtIso).toLocaleDateString();
     const subjLabel = baselineSession.subject.name || baselineSession.subject.subjectId || 'Past Trial';
     return {
-      baselineLabel: `${subjLabel} · ${dateLabel}`,
+      baselineLabel: customAlias || `${subjLabel} · ${dateLabel}`,
       distanceDeltaM: Number(distanceDeltaM.toFixed(1)),
       timeDeltaSec: Number(timeDeltaSec.toFixed(1)),
       powerDeltaW: Math.round(riderPowerW - ghostPowerW),
@@ -603,7 +710,8 @@ export function evaluateGhostComparison(
       ? { ...DEFAULT_GHOST_PACER_CONFIG, inputMode: 'watts', targetWatts: syntheticPacer }
       : syntheticPacer!;
 
-  const basePacerW = resolveGhostBasePowerW(pacerCfg, trialConfig, riderWeightKg);
+  const rawBasePacerW = resolveGhostBasePowerW(pacerCfg, trialConfig, riderWeightKg);
+  const basePacerW = Math.max(40, rawBasePacerW * scaleFrac);
   if (!basePacerW || basePacerW <= 0) return null;
 
   let ghostDistKm = 0;
@@ -611,6 +719,7 @@ export function evaluateGhostComparison(
   let ghostSpeedKph = 0;
   let ghostInstantW = basePacerW;
   const undul = trialConfig.rollingUndulationScale ?? 1.0;
+  const rho = computeAirDensityKgM3(trialConfig.ambientConditions);
 
   if (trialConfig.courseProfile === 'flat' && pacerCfg.pacingProfile === 'even') {
     ghostSpeedKph = computeRoadSpeedKph(
@@ -618,7 +727,8 @@ export function evaluateGhostComparison(
       riderWeightKg,
       trialConfig.baseGradePct,
       trialConfig.cdaM2,
-      trialConfig.crr
+      trialConfig.crr,
+      rho
     );
     ghostDistKm = (ghostSpeedKph / 3600) * trialElapsedSec;
     ghostWorkKj = (basePacerW * trialElapsedSec) / 1000;
@@ -632,7 +742,8 @@ export function evaluateGhostComparison(
         trialConfig.courseProfile,
         trialConfig.baseGradePct,
         ghostDistKm,
-        undul
+        undul,
+        trialConfig.customCourse
       );
       const progFrac =
         computeTrialProgressPct(trialConfig, tMid, ghostDistKm, ghostWorkKj) / 100;
@@ -649,7 +760,8 @@ export function evaluateGhostComparison(
         riderWeightKg,
         g,
         trialConfig.cdaM2,
-        trialConfig.crr
+        trialConfig.crr,
+        rho
       );
       ghostDistKm += (spd / 3600) * stepSec;
       ghostWorkKj += (instW * stepSec) / 1000;
@@ -661,7 +773,8 @@ export function evaluateGhostComparison(
         trialConfig.courseProfile,
         trialConfig.baseGradePct,
         0,
-        undul
+        undul,
+        trialConfig.customCourse
       );
       ghostInstantW = evaluateGhostInstantPowerW(
         basePacerW,
@@ -676,7 +789,8 @@ export function evaluateGhostComparison(
         riderWeightKg,
         startGrade,
         trialConfig.cdaM2,
-        trialConfig.crr
+        trialConfig.crr,
+        rho
       );
     }
   }
@@ -696,7 +810,7 @@ export function evaluateGhostComparison(
     pacerCfg.pacingProfile !== 'even' && profMeta ? ` · ${profMeta.shortLabel}` : '';
 
   return {
-    baselineLabel: `Pacer (${Math.round(ghostInstantW)} W${profSuffix})`,
+    baselineLabel: customAlias || `Pacer (${Math.round(ghostInstantW)} W${profSuffix})`,
     distanceDeltaM: Number(distanceDeltaM.toFixed(1)),
     timeDeltaSec: Number(timeDeltaSec.toFixed(1)),
     powerDeltaW: Math.round(riderPowerW - ghostInstantW),
@@ -710,7 +824,7 @@ export function evaluateGhostComparison(
 
 /**
  * Summarizes telemetry packet freshness, effective sensor update rate, max packet age gap,
- * and background tab focus-loss events for post-trial QC auditing.
+ * trainer commanded-vs-actual load tracking error, and background tab focus-loss events.
  */
 export function computeTelemetryQualitySummary(
   samples: TelemetrySample[],
@@ -730,15 +844,27 @@ export function computeTelemetryQualitySummary(
       maxPacketGapMs: 0,
       tabHiddenCount,
       tabHiddenDurationMs,
+      trackingSampleCount: 0,
+      meanPowerTrackingErrorW: null,
+      rmsPowerTrackingErrorW: null,
     };
   }
   let freshSamples = 0;
   let maxPacketGapMs = 0;
+  let trackingSampleCount = 0;
+  let sumErrW = 0;
+  let sumSqErrW = 0;
   for (let i = 0; i < totalSamples; i++) {
     const s = samples[i];
     if (s.isNewPacket !== false) freshSamples += 1;
     if (typeof s.packetAgeMs === 'number' && s.packetAgeMs > maxPacketGapMs) {
       maxPacketGapMs = s.packetAgeMs;
+    }
+    if (typeof s.commandedWatts === 'number' && s.commandedWatts > 5 && s.cadenceRpm > 20) {
+      const err = s.powerW - s.commandedWatts;
+      sumErrW += err;
+      sumSqErrW += err * err;
+      trackingSampleCount += 1;
     }
   }
   const repeatedSamples = totalSamples - freshSamples;
@@ -755,6 +881,11 @@ export function computeTelemetryQualitySummary(
     maxPacketGapMs: Math.round(maxPacketGapMs),
     tabHiddenCount,
     tabHiddenDurationMs: Math.round(tabHiddenDurationMs),
+    trackingSampleCount,
+    meanPowerTrackingErrorW:
+      trackingSampleCount >= 5 ? Number((sumErrW / trackingSampleCount).toFixed(1)) : null,
+    rmsPowerTrackingErrorW:
+      trackingSampleCount >= 5 ? Number(Math.sqrt(sumSqErrW / trackingSampleCount).toFixed(1)) : null,
   };
 }
 
@@ -1114,18 +1245,28 @@ export function buildTimeTrialSessionCSVString(session: RecordedSession): string
     `Protocol,${escapeCsv(session.protocolName)}`,
     `Target Mode,${trialConfig.targetMode}`,
     `Target Value,${escapeCsv(ttAnalysis.targetSummaryLabel)}`,
-    `Course Profile,${trialConfig.courseProfile} (Base Grade ${trialConfig.baseGradePct}%${
-      trialConfig.courseProfile === 'rolling'
-        ? ` · Undulations ${(trialConfig.rollingUndulationScale ?? 1.0).toFixed(1)}x`
-        : ''
-    })`,
+    `Course Profile,${escapeCsv(
+      trialConfig.courseProfile === 'custom' && trialConfig.customCourse
+        ? `custom (${trialConfig.customCourse.name} · ${trialConfig.customCourse.totalDistanceKm.toFixed(1)} km · +${trialConfig.customCourse.elevationGainM} m)`
+        : `${trialConfig.courseProfile} (Base Grade ${trialConfig.baseGradePct}%${
+            trialConfig.courseProfile === 'rolling'
+              ? ` · Undulations ${(trialConfig.rollingUndulationScale ?? 1.0).toFixed(1)}x`
+              : ''
+          })`
+    )}`,
     `CdA (m^2),${trialConfig.cdaM2}`,
+    `Ambient Lab Conditions,${escapeCsv(formatAmbientConditionsSummary(trialConfig.ambientConditions))}`,
     `HUD Feedback Condition,${escapeCsv(session.hudConditionLabel || 'Not recorded')}`,
     `Ghost Pacer Condition,${escapeCsv(session.ghostPacerSummary || 'Off / None')}`,
     `Ergometer,${escapeCsv(session.deviceName)} (${session.deviceType})`,
     `Trainer Firmware (0x2A26),${escapeCsv(devInfo?.firmwareRevision || 'Not reported')}`,
     `Trainer Hardware / Model,${escapeCsv([devInfo?.manufacturer, devInfo?.modelNumber, devInfo?.hardwareRevision ? `HW ${devInfo.hardwareRevision}` : null].filter(Boolean).join(' · ') || 'Not reported')}`,
     `QC Telemetry Freshness,${tq ? `${tq.freshPct.toFixed(1)}% fresh (${tq.freshSamples}/${tq.totalSamples}, ${tq.effectiveHz.toFixed(2)} Hz eff., max gap ${tq.maxPacketGapMs} ms)` : 'Not recorded'}`,
+    `QC Trainer Load Tracking,${
+      tq && typeof tq.rmsPowerTrackingErrorW === 'number'
+        ? `Mean bias ${(tq.meanPowerTrackingErrorW ?? 0) >= 0 ? '+' : ''}${(tq.meanPowerTrackingErrorW ?? 0).toFixed(1)} W · RMS ${tq.rmsPowerTrackingErrorW.toFixed(1)} W (n=${tq.trackingSampleCount ?? 0})`
+        : 'Not applicable / Passive resistance'
+    }`,
     `QC Tab Focus Loss,${tq ? (tq.tabHiddenCount > 0 ? `FLAGGED: ${tq.tabHiddenCount}x (${(tq.tabHiddenDurationMs / 1000).toFixed(1)}s hidden)` : 'None (foreground throughout)') : 'Not recorded'}`,
     `QC Torque Verification,${escapeCsv(torqueQcStr)}`,
     `QC Power Pedal Check,${escapeCsv(pedalQcStr)}`,
@@ -1232,7 +1373,7 @@ export function buildTimeTrialSessionCSVString(session: RecordedSession): string
     ),
     '',
     '# High-Frequency Time-Series Telemetry',
-    'Elapsed (s),Stage,Progress (%),Distance (km),Work (kJ),Power (W),Relative Power (W/kg),Speed (km/h),Cadence (RPM),Heart Rate (BPM),Torque (N*m),Gear Index,Gear Ratio,Grade (%),New Packet,Packet Age (ms)',
+    'Elapsed (s),Stage,Progress (%),Distance (km),Work (kJ),Power (W),Commanded Power (W),Relative Power (W/kg),Speed (km/h),Cadence (RPM),Heart Rate (BPM),Torque (N*m),Target Torque (N*m),Gear Index,Gear Ratio,Grade (%),New Packet,Packet Age (ms)',
     ...session.samples.map((s) =>
       [
         s.elapsedSec.toFixed(3),
@@ -1241,11 +1382,13 @@ export function buildTimeTrialSessionCSVString(session: RecordedSession): string
         s.distanceKm.toFixed(4),
         s.cumulativeWorkKj.toFixed(3),
         s.powerW.toFixed(1),
+        s.commandedWatts === undefined ? '' : s.commandedWatts.toFixed(1),
         (s.powerW / Math.max(1, subject.weightKg)).toFixed(2),
         s.speedKph.toFixed(2),
         s.cadenceRpm.toFixed(1),
         s.heartRateBpm.toFixed(0),
         s.torqueNm.toFixed(2),
+        s.targetTorqueNm === undefined ? '' : s.targetTorqueNm.toFixed(2),
         s.gearIndex,
         escapeCsv(s.gearLabel),
         s.gradePct.toFixed(1),
@@ -1305,6 +1448,10 @@ export function exportAllTimeTrialSessionsMasterCSV(sessions: RecordedSession[])
     'Protocol',
     'Target Mode',
     'Course',
+    'Ambient Temp (C)',
+    'Ambient RH (%)',
+    'Barometric Pressure (hPa)',
+    'Air Density (kg/m3)',
     'HUD Feedback Condition',
     'Ghost Pacer Condition',
     'Ergometer',
@@ -1333,6 +1480,7 @@ export function exportAllTimeTrialSessionsMasterCSV(sessions: RecordedSession[])
     'Fresh Packets (%)',
     'Effective Hz',
     'Max Packet Gap (ms)',
+    'Load Tracking RMS (W)',
     'Tab Hidden Count',
     'QC Torque Check',
     'QC Pedal Check',
@@ -1344,12 +1492,17 @@ export function exportAllTimeTrialSessionsMasterCSV(sessions: RecordedSession[])
     const sub = s.subject;
     const qc = s.qcStamp;
     const tq = qc?.telemetryQuality;
+    const amb = s.trialConfig?.ambientConditions;
     const torqueQc = qc?.torqueVerification
       ? `${qc.torqueVerification.verifiedAtIso.slice(0, 10)} (${qc.torqueVerification.errorPct >= 0 ? '+' : ''}${qc.torqueVerification.errorPct.toFixed(1)}%)`
       : '';
     const pedalQc = qc?.pedalCheck
       ? `${qc.pedalCheck.completedAtIso.slice(0, 10)} (${qc.pedalCheck.meanBiasPct >= 0 ? '+' : ''}${qc.pedalCheck.meanBiasPct.toFixed(1)}% ${qc.pedalCheck.verdict})`
       : '';
+    const courseLabel =
+      s.trialConfig?.courseProfile === 'custom' && s.trialConfig.customCourse
+        ? `custom:${s.trialConfig.customCourse.name}`
+        : s.trialConfig?.courseProfile || 'flat';
     return [
       escapeCsv(s.id),
       escapeCsv(s.createdAtIso),
@@ -1369,7 +1522,11 @@ export function exportAllTimeTrialSessionsMasterCSV(sessions: RecordedSession[])
       sub.handlebarReachCm ?? '',
       escapeCsv(s.protocolName),
       s.trialConfig?.targetMode || 'distance',
-      escapeCsv(s.trialConfig?.courseProfile || 'flat'),
+      escapeCsv(courseLabel),
+      amb?.tempC ?? '',
+      amb?.humidityPct ?? '',
+      amb?.pressureHpa ?? '',
+      computeAirDensityKgM3(amb).toFixed(4),
       escapeCsv(s.hudConditionLabel || ''),
       escapeCsv(s.ghostPacerSummary || ''),
       escapeCsv(s.deviceName),
@@ -1398,6 +1555,7 @@ export function exportAllTimeTrialSessionsMasterCSV(sessions: RecordedSession[])
       tq ? tq.freshPct : '',
       tq ? tq.effectiveHz : '',
       tq ? tq.maxPacketGapMs : '',
+      tq && typeof tq.rmsPowerTrackingErrorW === 'number' ? tq.rmsPowerTrackingErrorW : '',
       tq ? tq.tabHiddenCount : '',
       escapeCsv(torqueQc),
       escapeCsv(pedalQc),
@@ -1545,8 +1703,52 @@ export function parseImportedProtocolJSON(rawText: string): ImportedProtocolPayl
   const crr = clampNum(rawCfg.crr, 0.002, 0.015);
   if (crr !== undefined) cfg.crr = Number(crr.toFixed(4));
 
-  if (rawCfg.courseProfile === 'flat' || rawCfg.courseProfile === 'rolling' || rawCfg.courseProfile === 'climb') {
+  if (
+    rawCfg.courseProfile === 'flat' ||
+    rawCfg.courseProfile === 'rolling' ||
+    rawCfg.courseProfile === 'climb' ||
+    rawCfg.courseProfile === 'custom'
+  ) {
     cfg.courseProfile = rawCfg.courseProfile;
+  }
+  if (rawCfg.customCourse && typeof rawCfg.customCourse === 'object') {
+    const cc = rawCfg.customCourse as Record<string, unknown>;
+    if (Array.isArray(cc.points) && cc.points.length >= 2) {
+      const cleanPts = cc.points
+        .filter(
+          (p): p is { distanceKm: number; elevationM: number; gradePct: number } =>
+            Boolean(p) &&
+            typeof p === 'object' &&
+            typeof (p as Record<string, unknown>).distanceKm === 'number' &&
+            typeof (p as Record<string, unknown>).elevationM === 'number' &&
+            typeof (p as Record<string, unknown>).gradePct === 'number'
+        )
+        .slice(0, 250);
+      if (cleanPts.length >= 2) {
+        cfg.customCourse = {
+          name: typeof cc.name === 'string' && cc.name.trim() ? cc.name.trim().slice(0, 64) : 'Imported Course',
+          source: cc.source === 'segments' ? 'segments' : 'gpx',
+          totalDistanceKm:
+            typeof cc.totalDistanceKm === 'number' && Number.isFinite(cc.totalDistanceKm)
+              ? cc.totalDistanceKm
+              : cleanPts[cleanPts.length - 1].distanceKm,
+          elevationGainM:
+            typeof cc.elevationGainM === 'number' && Number.isFinite(cc.elevationGainM)
+              ? Math.round(cc.elevationGainM)
+              : 0,
+          points: cleanPts,
+        };
+      }
+    }
+  }
+  if (rawCfg.ambientConditions && typeof rawCfg.ambientConditions === 'object') {
+    const ac = rawCfg.ambientConditions as Record<string, unknown>;
+    cfg.ambientConditions = {
+      tempC: clampNum(ac.tempC, -10, 55) ?? null,
+      humidityPct: clampNum(ac.humidityPct, 0, 100) ?? null,
+      pressureHpa: clampNum(ac.pressureHpa, 550, 1080) ?? null,
+      useAmbientAirDensity: Boolean(ac.useAmbientAirDensity),
+    };
   }
   const baseGrade = clampNum(rawCfg.baseGradePct, -5, 12);
   if (baseGrade !== undefined) cfg.baseGradePct = Number(baseGrade.toFixed(1));

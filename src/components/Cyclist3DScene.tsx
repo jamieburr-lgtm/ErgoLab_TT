@@ -4,7 +4,12 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import type { CourseProfileId, HudCameraMode, RouteEnvironmentId } from '../types/ergometer';
+import type {
+  CourseProfileId,
+  CustomCourseProfile,
+  HudCameraMode,
+  RouteEnvironmentId,
+} from '../types/ergometer';
 import { getCourseElevationM } from '../utils/timeTrialPhysics';
 import {
   applyAvatarAnthropometry,
@@ -36,8 +41,10 @@ export interface Cyclist3DSceneProps {
   distanceKm: number;
   percentComplete: number;
   routeEnvironment: RouteEnvironmentId;
-  /** Active course elevation profile ('flat' | 'rolling' | 'climb') used to curve 3D hills & descents */
+  /** Active course elevation profile ('flat' | 'rolling' | 'climb' | 'custom') used to curve 3D hills & descents */
   courseProfile?: CourseProfileId;
+  /** Optional custom imported GPX or segment-defined course elevation profile */
+  customCourse?: CustomCourseProfile | null;
   /** Configured base grade (%) for the course elevation profile */
   baseGradePct?: number;
   /** Rolling hills undulation frequency multiplier (0.25x - 3.5x) */
@@ -2568,6 +2575,7 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
   percentComplete,
   routeEnvironment,
   courseProfile = 'flat',
+  customCourse = null,
   baseGradePct = 0,
   rollingUndulationScale = 1.0,
   finishDistanceRemainingM = null,
@@ -2591,6 +2599,7 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
     distanceKm,
     percentComplete,
     courseProfile,
+    customCourse,
     baseGradePct,
     rollingUndulationScale,
     finishDistanceRemainingM,
@@ -2611,6 +2620,7 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
     distanceKm,
     percentComplete,
     courseProfile,
+    customCourse,
     baseGradePct,
     rollingUndulationScale,
     finishDistanceRemainingM,
@@ -3131,9 +3141,15 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
       baseGrade: number,
       climbWeight: number,
       rollingWeight: number,
-      undulationScale: number
+      undulationScale: number,
+      customCourseData?: CustomCourseProfile | null,
+      customWeight = 0
     ) => {
-      const flatWeight = Math.max(0, 1 - climbWeight - rollingWeight);
+      const hasCustom = Boolean(
+        customWeight > 0.001 && customCourseData && customCourseData.points.length >= 2
+      );
+      const effCustomW = hasCustom ? customWeight : 0;
+      const flatWeight = Math.max(0, 1 - climbWeight - rollingWeight - effCustomW);
       const e0Flat =
         flatWeight > 0.001
           ? getCourseElevationM('flat', baseGrade, courseDistKm, undulationScale)
@@ -3146,6 +3162,9 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
         rollingWeight > 0.001
           ? getCourseElevationM('rolling', baseGrade, courseDistKm, undulationScale)
           : 0;
+      const e0Custom = hasCustom
+        ? getCourseElevationM('custom', baseGrade, courseDistKm, undulationScale, customCourseData)
+        : 0;
 
       let minY = 0;
       for (let k = 0; k < PROFILE_SAMPLES; k++) {
@@ -3166,6 +3185,12 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
           relElevM +=
             rollingWeight *
             (getCourseElevationM('rolling', baseGrade, dZ, undulationScale) - e0Rolling);
+        }
+        if (hasCustom) {
+          relElevM +=
+            effCustomW *
+            (getCourseElevationM('custom', baseGrade, dZ, undulationScale, customCourseData) -
+              e0Custom);
         }
         const y = relElevM * VISUAL_GRADE_EXAGGERATION;
         roadProfileY[k] = y;
@@ -3681,13 +3706,17 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
         5.5,
         dt
       );
+      const customW =
+        activeProfile === 'custom' && s.customCourse && s.customCourse.points.length >= 2 ? 1 : 0;
 
       updateRoadElevationProfile(
         smoothCourseDistKm,
         smoothBaseGrade,
         smoothClimbWeight,
         smoothRollingWeight,
-        smoothUndulationScale
+        smoothUndulationScale,
+        s.customCourse,
+        customW
       );
 
       // Smoothly advance finish line distance at 60 FPS locked to telemetry

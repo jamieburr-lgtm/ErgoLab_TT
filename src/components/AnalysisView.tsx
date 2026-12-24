@@ -18,6 +18,7 @@ import {
   exportAllTimeTrialSessionsMasterCSV,
   exportTimeTrialSessionToCSV,
   exportTimeTrialSessionToJSON,
+  formatAmbientConditionsSummary,
   formatRpeScaleLabel,
   formatTrialClock,
 } from '../utils/timeTrialPhysics';
@@ -287,7 +288,11 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
           label="Distance"
           value={`${a.totalDistanceKm.toFixed(2)}`}
           unit="km"
-          sub={`Course: ${session.trialConfig.courseProfile}`}
+          sub={`Course: ${
+            session.trialConfig.courseProfile === 'custom' && session.trialConfig.customCourse
+              ? session.trialConfig.customCourse.name
+              : session.trialConfig.courseProfile
+          }`}
           delta={
             cmpA ? formatDelta(a.totalDistanceKm - cmpA.totalDistanceKm, ' km') : undefined
           }
@@ -528,6 +533,14 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
                   ? `${session.qcStamp.pedalCheck.completedAtIso.slice(0, 10)} (${session.qcStamp.pedalCheck.meanBiasPct >= 0 ? '+' : ''}${session.qcStamp.pedalCheck.meanBiasPct.toFixed(1)}% ${session.qcStamp.pedalCheck.verdict.toUpperCase()})`
                   : 'None'}
               </span>
+              {session.trialConfig.ambientConditions &&
+                (session.trialConfig.ambientConditions.tempC != null ||
+                  session.trialConfig.ambientConditions.humidityPct != null ||
+                  session.trialConfig.ambientConditions.pressureHpa != null) && (
+                  <span>
+                    Ambient: {formatAmbientConditionsSummary(session.trialConfig.ambientConditions)}
+                  </span>
+                )}
             </div>
           </div>
 
@@ -549,6 +562,16 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
                 {session.qcStamp.telemetryQuality.effectiveHz.toFixed(1)} Hz eff · max gap{' '}
                 {session.qcStamp.telemetryQuality.maxPacketGapMs} ms)
               </span>
+              {typeof session.qcStamp.telemetryQuality.rmsPowerTrackingErrorW === 'number' && (
+                <span>
+                  Load Tracking:{' '}
+                  <strong className="text-neutral-800 dark:text-neutral-200 font-semibold">
+                    {(session.qcStamp.telemetryQuality.meanPowerTrackingErrorW ?? 0) >= 0 ? '+' : ''}
+                    {(session.qcStamp.telemetryQuality.meanPowerTrackingErrorW ?? 0).toFixed(1)} W
+                  </strong>{' '}
+                  bias · RMS {session.qcStamp.telemetryQuality.rmsPowerTrackingErrorW.toFixed(1)} W
+                </span>
+              )}
               {session.qcStamp.telemetryQuality.tabHiddenCount > 0 ? (
                 <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 font-semibold">
                   <AlertTriangle className="w-3 h-3" />

@@ -19,7 +19,32 @@ export type TrialTargetMode = 'distance' | 'time' | 'work';
 
 export type RouteEnvironmentId = 'alpine' | 'coastal' | 'sunset';
 
-export type CourseProfileId = 'flat' | 'rolling' | 'climb';
+export type CourseProfileId = 'flat' | 'rolling' | 'climb' | 'custom';
+
+export interface CustomCoursePoint {
+  distanceKm: number;
+  elevationM: number;
+  gradePct: number;
+}
+
+export interface CustomCourseProfile {
+  name: string;
+  source: 'gpx' | 'segments';
+  totalDistanceKm: number;
+  elevationGainM: number;
+  points: CustomCoursePoint[];
+}
+
+export interface AmbientConditions {
+  /** Ambient laboratory air temperature (°C) */
+  tempC?: number | null;
+  /** Ambient relative humidity (%) */
+  humidityPct?: number | null;
+  /** Ambient barometric pressure (hPa / mbar) */
+  pressureHpa?: number | null;
+  /** When true, applies calculated humid air density ρ to virtual road physics; default false uses standardized 1.225 kg/m³ */
+  useAmbientAirDensity?: boolean;
+}
 
 export type HudCameraMode = 'chase' | 'broadcast' | 'cockpit';
 
@@ -44,6 +69,10 @@ export interface GhostPacerConfig {
   pacingProfile: GhostPacingProfileId;
   /** Split / climb surge / variability amplitude (%) — typically 5–20% */
   intensityPct: number;
+  /** Deception / study manipulation multiplier applied to ghost power/speed (default 100%, e.g., 102% = +2% faster) */
+  scalePct?: number;
+  /** Custom label shown on the Athlete HUD to blind the athlete to the true offset (e.g., "Your Baseline") */
+  displayAlias?: string;
 }
 
 export interface GearSpec {
@@ -120,6 +149,10 @@ export interface TimeTrialConfig {
   baseGradePct: number;
   /** Undulation frequency multiplier for Rolling Hills courses (0.3 = fewer long rollers, 1.0 = default, 3.0 = frequent punchy hills) */
   rollingUndulationScale?: number;
+  /** Optional custom imported GPX or segment-defined course elevation profile */
+  customCourse?: CustomCourseProfile | null;
+  /** Optional laboratory ambient temperature, humidity, and barometric pressure */
+  ambientConditions?: AmbientConditions;
   /** Optional 5-second rolling start countdown (5-4-3-2-1 GO!) right before t = 0 */
   includeRollingStart?: boolean;
   /** Starting gear index (1..22) */
@@ -280,6 +313,12 @@ export interface TelemetryQualitySummary {
   maxPacketGapMs: number;
   tabHiddenCount: number;
   tabHiddenDurationMs: number;
+  /** Number of samples where an active trainer commanded wattage target was logged */
+  trackingSampleCount?: number;
+  /** Signed mean tracking error (Measured Power - Commanded Power) in Watts */
+  meanPowerTrackingErrorW?: number | null;
+  /** Root-mean-square tracking deviation between Measured and Commanded Power in Watts */
+  rmsPowerTrackingErrorW?: number | null;
 }
 
 export interface SessionQcStamp {
@@ -325,6 +364,10 @@ export interface TelemetrySample {
   stageType: StageType;
   /** Seconds elapsed inside the current stage */
   stageElapsedSec: number;
+  /** Commanded target wattage sent to the smart trainer at this sample (if ERG / Dynamic-Torque active) */
+  commandedWatts?: number;
+  /** Modeled target crank torque (N·m) requested for the active virtual gear & road grade */
+  targetTorqueNm?: number;
   /** True when a brand-new hardware/BLE packet arrived since the previous recorded sample */
   isNewPacket?: boolean;
   /** Age in milliseconds of the underlying sensor packet when sampled */
