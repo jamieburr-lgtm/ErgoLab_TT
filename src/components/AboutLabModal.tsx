@@ -1,10 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { BookOpen, Building2, Check, Coffee, Copy, ExternalLink, X, Zap } from 'lucide-react';
+import { BookOpen, Building2, Check, Coffee, Copy, ExternalLink, RefreshCw, X, Zap } from 'lucide-react';
 import {
   DEFAULT_LAB_BRANDING,
   GUELPH_HPL_PRESET,
   ORIGIN_LAB_FULL,
   SOFTWARE_NAME,
+  SOFTWARE_VERSION,
   getApaCitation,
   getBibtexCitation,
   getDisplayLabTitle,
@@ -13,6 +14,12 @@ import {
   type LabBrandingConfig,
 } from '../utils/labBranding';
 import { isAnalyticsEnabled, setAnalyticsEnabled, trackEvent } from '../utils/analytics';
+import {
+  applyPendingPwaUpdate,
+  checkForPwaUpdate,
+  setPwaAutoUpdatesEnabled,
+  usePwaUpdateState,
+} from '../utils/pwaUpdateManager';
 
 export type AboutLabModalTab = 'about' | 'branding';
 
@@ -23,6 +30,7 @@ interface AboutLabModalProps {
   branding: LabBrandingConfig;
   onUpdateBranding: (next: LabBrandingConfig) => void;
   onCompanionUrlChange?: (url: string) => void;
+  isTrialRunning?: boolean;
 }
 
 export const AboutLabModal: React.FC<AboutLabModalProps> = ({
@@ -32,12 +40,14 @@ export const AboutLabModal: React.FC<AboutLabModalProps> = ({
   branding,
   onUpdateBranding,
   onCompanionUrlChange,
+  isTrialRunning = false,
 }) => {
   const [tab, setTab] = useState<AboutLabModalTab>(initialTab);
   const [copiedKey, setCopiedKey] = useState<'apa' | 'bibtex' | null>(null);
   const [analyticsEnabled, setAnalyticsEnabledState] = useState<boolean>(() =>
     isAnalyticsEnabled()
   );
+  const pwaUpdate = usePwaUpdateState();
   const [wingateUrl, setWingateUrl] = useState<string>(() => loadCompanionWingateUrl());
   const [wingateUrlDraft, setWingateUrlDraft] = useState<string>(() => loadCompanionWingateUrl());
   const [editingWingateUrl, setEditingWingateUrl] = useState(false);
@@ -162,6 +172,94 @@ export const AboutLabModal: React.FC<AboutLabModalProps> = ({
                   <p className="text-[11px] text-neutral-400 dark:text-neutral-500">
                     Designed by Jamie Burr
                   </p>
+                </div>
+              </div>
+
+              {/* App Version & Automatic Updates Toggle (Default ON; pausable during a study) */}
+              <div className="rounded-md border border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-neutral-900/40 px-3.5 py-3 space-y-2.5">
+                <div className="flex items-start justify-between gap-4">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="flex items-center gap-2 text-xs font-medium text-neutral-900 dark:text-neutral-100">
+                      <span>Automatic Updates</span>
+                      <span className="text-[11px] font-mono text-neutral-500 dark:text-neutral-400">
+                        v{SOFTWARE_VERSION}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-neutral-500 dark:text-neutral-400 leading-relaxed">
+                      {pwaUpdate.autoUpdatesEnabled
+                        ? `Updates install automatically when idle (never mid-trial or while inspecting a finished trace). Pause to lock v${SOFTWARE_VERSION} across an active study.`
+                        : `Updates are paused — this workstation stays locked on v${SOFTWARE_VERSION} for study consistency until you resume or apply a waiting build.`}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={pwaUpdate.autoUpdatesEnabled}
+                    aria-label="Toggle automatic updates"
+                    onClick={() => setPwaAutoUpdatesEnabled(!pwaUpdate.autoUpdatesEnabled)}
+                    className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors mt-0.5 ${
+                      pwaUpdate.autoUpdatesEnabled
+                        ? 'bg-[#9B1B2B] border-[#9B1B2B]'
+                        : 'bg-neutral-300 dark:bg-neutral-700 border-neutral-300 dark:border-neutral-600'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform ${
+                        pwaUpdate.autoUpdatesEnabled ? 'translate-x-4' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-neutral-200/80 dark:border-neutral-800/80 text-[11px]">
+                  <span
+                    className={
+                      !pwaUpdate.autoUpdatesEnabled && pwaUpdate.updateAvailable
+                        ? 'text-amber-700 dark:text-amber-300 font-medium'
+                        : 'text-neutral-500 dark:text-neutral-400'
+                    }
+                  >
+                    {pwaUpdate.statusMessage ||
+                      (pwaUpdate.updateAvailable
+                        ? pwaUpdate.autoUpdatesEnabled
+                          ? 'New build queued — will apply automatically once idle'
+                          : 'New build waiting while updates are paused'
+                        : pwaUpdate.autoUpdatesEnabled
+                          ? 'Auto-updates active when idle'
+                          : `Version locked at v${SOFTWARE_VERSION}`)}
+                  </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {!pwaUpdate.autoUpdatesEnabled && pwaUpdate.updateAvailable ? (
+                      <button
+                        type="button"
+                        disabled={isTrialRunning || pwaUpdate.applying}
+                        onClick={() => applyPendingPwaUpdate()}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#9B1B2B] hover:bg-[#B22234] text-white font-semibold transition-colors disabled:opacity-45"
+                        title={
+                          isTrialRunning
+                            ? 'Finish or stop the active trial before reloading to update'
+                            : 'Apply the waiting build and reload now'
+                        }
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 ${pwaUpdate.applying ? 'animate-spin' : ''}`}
+                        />
+                        {pwaUpdate.applying ? 'Reloading…' : 'Apply & Reload'}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={pwaUpdate.checking}
+                        onClick={() => void checkForPwaUpdate()}
+                        className="inline-flex items-center gap-1 text-neutral-600 dark:text-neutral-300 hover:text-neutral-950 dark:hover:text-white font-medium transition-colors disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 ${pwaUpdate.checking ? 'animate-spin' : ''}`}
+                        />
+                        {pwaUpdate.checking ? 'Checking…' : 'Check for updates'}
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
 

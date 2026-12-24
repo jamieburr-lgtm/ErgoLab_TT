@@ -113,6 +113,7 @@ import {
   parseGpxCourseFile,
   parseGradientSegmentsText,
 } from './utils/gpxCourseParser';
+import { exportTimeTrialSessionToTCX } from './utils/tcxExport';
 import {
   deleteSessionFromDb,
   loadAllSessionsFromDb,
@@ -174,6 +175,7 @@ import {
   saveTrialCheckpoint,
   type TrialCheckpoint,
 } from './utils/trialCheckpoint';
+import { setPwaTrialBusy, usePwaUpdateState } from './utils/pwaUpdateManager';
 import {
   HUD_BROADCAST_CHANNEL,
   getAthleteHudUrl,
@@ -400,6 +402,9 @@ export default function App() {
   const deviceInfoRef = useRef<DeviceHardwareInfo | null>(null);
   const [hrState, setHrState] = useState<ConnectionState>('disconnected');
   const [hrName, setHrName] = useState<string>('');
+  const [pedalState, setPedalState] = useState<ConnectionState>('disconnected');
+  const [pedalName, setPedalName] = useState<string>('');
+  const pedalNameRef = useRef<string>('');
   const [commandLogs, setCommandLogs] = useState<HardwareCommandEntry[]>([]);
 
   // Telemetry Freshness & Browser Tab Focus-Loss QC Tracking
@@ -603,6 +608,18 @@ export default function App() {
   // Keep screen awake while running a Time Trial or displaying Athlete HUD
   const { isLocked: wakeLockActive } = useWakeLock(testState === 'running' || athleteHudOpen);
 
+  // Sync active trial & trace-inspection state so auto-updates only apply when idle
+  const pwaUpdate = usePwaUpdateState();
+  useEffect(() => {
+    setPwaTrialBusy(
+      testState === 'running' ||
+        testState === 'completed' ||
+        view === 'analysis' ||
+        postTrialBanner !== null ||
+        torqueVerifyRunning
+    );
+  }, [testState, view, postTrialBanner, torqueVerifyRunning]);
+
   // Initialize ErgometerManager once
   useEffect(() => {
     const manager = new ErgometerManager({
@@ -643,6 +660,11 @@ export default function App() {
         setHrState(state);
         setHrName(name);
       },
+      onPedalStatusChange: (state, name) => {
+        setPedalState(state);
+        setPedalName(name);
+        pedalNameRef.current = name;
+      },
       onLog: (entry) => {
         setCommandLogs((prev) => [...prev.slice(-79), entry]);
       },
@@ -659,6 +681,7 @@ export default function App() {
     return () => {
       void manager.disconnectBike();
       void manager.disconnectHr();
+      void manager.disconnectDualPowerPedals();
     };
   }, []);
 
@@ -895,7 +918,8 @@ export default function App() {
           samplesRef.current,
           calibrationRef.current.sampleRateHz || 5,
           tabHiddenCountRef.current,
-          tabHiddenDurationMsRef.current
+          tabHiddenDurationMsRef.current,
+          pedalNameRef.current || undefined
         );
         const ghostScale = ghostPacerConfigRef.current.scalePct ?? 100;
         const ghostAlias = ghostPacerConfigRef.current.displayAlias?.trim();
@@ -1308,6 +1332,12 @@ export default function App() {
           percentComplete: Number(percentCompleteRef.current.toFixed(2)),
           commandedWatts,
           targetTorqueNm: modeledTargetTorqueNm,
+          ...(typeof reading.pedalPowerW === 'number' && Number.isFinite(reading.pedalPowerW)
+            ? { pedalPowerW: Number(reading.pedalPowerW.toFixed(1)) }
+            : {}),
+          ...(typeof reading.pedalCadenceRpm === 'number' && Number.isFinite(reading.pedalCadenceRpm)
+            ? { pedalCadenceRpm: Number(reading.pedalCadenceRpm.toFixed(1)) }
+            : {}),
           isNewPacket,
           packetAgeMs,
         };
@@ -1316,6 +1346,67 @@ export default function App() {
       }
     }, 50);
   }, [bikeState, applyStageErgometerLoad, advanceToStage, triggerPopup]);
+
+  // 1-Click 60-Second Guided Demo Ride (connects bench simulator, configures rolling 60s TT + Ghost Pacer, launches 3D HUD)
+  const handleStartGuidedDemoRide = useCallback(async () => {
+    if (testStateRef.current === 'running') return;
+
+    const currentSub = subjectRef.current;
+    const hasIdentity = idOnlyModeRef.current
+      ? Boolean(currentSub.subjectId.trim())
+      : Boolean(currentSub.name.trim() || currentSub.subjectId.trim());
+    const hasWeight =
+      Number.isFinite(currentSub.weightKg) && currentSub.weightKg >= 30 && currentSub.weightKg <= 220;
+    const hasHeight =
+      Number.isFinite(currentSub.heightCm) && currentSub.heightCm >= 135 && currentSub.heightCm <= 220;
+
+    if (!hasIdentity || !hasWeight || !hasHeight) {
+      const demoSub: SubjectProfile = {
+        ...currentSub,
+        name: currentSub.name.trim() || 'Demo Rider',
+        subjectId: currentSub.subjectId.trim() || 'DEMO-01',
+        weightKg: hasWeight ? currentSub.weightKg : 72,
+        heightCm: hasHeight ? currentSub.heightCm : 178,
+      };
+      subjectRef.current = demoSub;
+      setSubject(demoSub);
+    }
+
+    const demoConfig: TimeTrialConfig = {
+      ...trialConfigRef.current,
+      name: '60s Guided Demo · Rolling Hills',
+      targetMode: 'time',
+      targetDurationSec: 60,
+      includeWarmup: false,
+      includeRollingStart: false,
+      includeCooldown: false,
+      courseProfile: 'rolling',
+      baseGradePct: 0.5,
+      rollingUndulationScale: 1.1,
+      startingGearIndex: 14,
+      routeEnvironment: 'alpine',
+    };
+    trialConfigRef.current = demoConfig;
+    activeStagesRef.current = buildTimeTrialStages(demoConfig);
+    setTrialConfig(demoConfig);
+
+    const demoGhost: GhostPacerConfig = {
+      ...DEFAULT_GHOST_PACER_CONFIG,
+      inputMode: 'watts',
+      targetWatts: 245,
+      pacingProfile: 'gradient-aware',
+      intensityPct: 8,
+    };
+    baselineModeRef.current = 'pacer';
+    ghostPacerConfigRef.current = demoGhost;
+    setBaselineMode('pacer');
+    setGhostPacerConfig(demoGhost);
+
+    setView('console');
+    setAthleteHudOpen(true);
+    trackEvent('guided_demo_started');
+    await handleStartTrial();
+  }, [handleStartTrial]);
 
   const handleSkipStage = useCallback(() => {
     if (testStateRef.current !== 'running') return;
@@ -2735,6 +2826,32 @@ export default function App() {
               <Heart className="w-3.5 h-3.5" />
               {hrState === 'connected' ? hrName || 'HR Connected' : 'Connect HR'}
             </button>
+
+            {pedalState === 'connected' && (
+              <button
+                type="button"
+                onClick={() => setHardwareModalOpen(true)}
+                title="Live dual-recording BLE power pedals active — click to manage in Hardware modal"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 font-mono transition-colors hover:bg-cyan-500/15"
+              >
+                <Zap className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  Pedals:{' '}
+                  {typeof liveReading.pedalPowerW === 'number'
+                    ? `${Math.round(liveReading.pedalPowerW)} W`
+                    : pedalName || 'Paired'}
+                  {typeof liveReading.pedalPowerW === 'number' &&
+                    liveReading.powerW > 10 &&
+                    liveReading.pedalPowerW > 10 && (
+                      <>
+                        {' '}
+                        · Δ{liveReading.powerW - liveReading.pedalPowerW >= 0 ? '+' : ''}
+                        {Math.round(liveReading.powerW - liveReading.pedalPowerW)}W
+                      </>
+                    )}
+                </span>
+              </button>
+            )}
           </div>
 
           {/* Right: Lab Utilities & Offline Status */}
@@ -2948,6 +3065,15 @@ export default function App() {
               >
                 <FileJson className="w-3.5 h-3.5" />
                 JSON
+              </button>
+              <button
+                type="button"
+                onClick={() => exportTimeTrialSessionToTCX(postTrialBanner.session)}
+                title="Export Garmin TCX activity (GoldenCheetah, TrainingPeaks, WKO5, Strava)"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-emerald-600/40 text-xs font-medium text-emerald-900 dark:text-emerald-200 hover:bg-emerald-500/15"
+              >
+                <Download className="w-3.5 h-3.5" />
+                TCX
               </button>
               {isLabFolderSyncSupported() && !labFolderHandle && (
                 <button
@@ -5355,6 +5481,17 @@ export default function App() {
                           <Play className="w-3.5 h-3.5 fill-current" />
                           {testState === 'completed' ? 'Start New Trial' : 'Start Time Trial'}
                         </button>
+                        {testState === 'idle' && bikeState !== 'connected' && (
+                          <button
+                            type="button"
+                            onClick={() => void handleStartGuidedDemoRide()}
+                            title="Launch a 60-second Rolling Hills demo time trial with Ghost Pacer in the 3D Athlete HUD"
+                            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-900 text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors"
+                          >
+                            <Sparkles className="w-3.5 h-3.5 text-[#F5A623]" />
+                            Try 60s Demo
+                          </button>
+                        )}
                         {testState === 'completed' && selectedSession && (
                           <button
                             type="button"
@@ -6030,6 +6167,7 @@ export default function App() {
             onOpenLabBranding={() => setAboutModalTab('branding')}
             onSelectSession={(id) => setSelectedSessionId(id)}
             onUpdateSessionSubject={handleUpdateSessionSubject}
+            onStartDemoRide={() => void handleStartGuidedDemoRide()}
           />
         )}
 
@@ -6044,6 +6182,7 @@ export default function App() {
             }}
             onDeleteSession={handleDeleteSession}
             onImportSessions={handleImportSessions}
+            onStartDemoRide={() => void handleStartGuidedDemoRide()}
           />
         )}
       </main>
@@ -6062,6 +6201,28 @@ export default function App() {
               className="hover:text-neutral-900 dark:hover:text-white transition-colors"
             >
               Custom Lab Header
+            </button>
+            <span>·</span>
+            <button
+              type="button"
+              onClick={() => setAboutModalTab('about')}
+              title={
+                pwaUpdate.autoUpdatesEnabled
+                  ? 'Automatic updates are on when idle (paused during trials and trace analysis). Click to lock version during a study.'
+                  : 'Automatic updates are paused so this workstation stays locked on the current version.'
+              }
+              className={`font-mono transition-colors ${
+                !pwaUpdate.autoUpdatesEnabled
+                  ? 'text-amber-600 dark:text-amber-400 font-semibold hover:text-amber-700 dark:hover:text-amber-300'
+                  : 'hover:text-neutral-900 dark:hover:text-white'
+              }`}
+            >
+              v{SOFTWARE_VERSION} ·{' '}
+              {!pwaUpdate.autoUpdatesEnabled && pwaUpdate.updateAvailable
+                ? 'Update Waiting'
+                : pwaUpdate.autoUpdatesEnabled
+                  ? 'Auto-Updates On'
+                  : 'Updates Paused'}
             </button>
             <span>·</span>
             <button
@@ -6163,6 +6324,8 @@ export default function App() {
         deviceInfo={deviceInfo}
         hrState={hrState}
         hrName={hrName}
+        pedalState={pedalState}
+        pedalName={pedalName}
         calibration={calibration}
         onUpdateCalibration={setCalibration}
         onConnectWahoo={() => void ergometerRef.current?.connectWahooBluetooth(false)}
@@ -6173,6 +6336,8 @@ export default function App() {
         onDisconnectBike={() => void ergometerRef.current?.disconnectBike()}
         onConnectHr={() => void ergometerRef.current?.connectHeartRateMonitor()}
         onDisconnectHr={() => void ergometerRef.current?.disconnectHr()}
+        onConnectDualPedals={() => void ergometerRef.current?.connectDualPowerPedals()}
+        onDisconnectDualPedals={() => void ergometerRef.current?.disconnectDualPowerPedals()}
         commandLogs={commandLogs}
         onClearLogs={() => setCommandLogs([])}
         onOpenTorqueVerification={() => {
@@ -6287,6 +6452,7 @@ export default function App() {
         branding={labBranding}
         onUpdateBranding={setLabBranding}
         onCompanionUrlChange={setWingateCompanionUrl}
+        isTrialRunning={testState === 'running'}
       />
 
       <LabGuideModal

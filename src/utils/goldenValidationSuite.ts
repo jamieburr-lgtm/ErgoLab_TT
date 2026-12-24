@@ -1,5 +1,6 @@
 import type {
   GhostPacerConfig,
+  RecordedSession,
   SubjectProfile,
   TelemetrySample,
   TimeTrialConfig,
@@ -8,6 +9,7 @@ import {
   analyzeTimeTrialSession,
   computeAirDensityKgM3,
   computeRoadSpeedKph,
+  computeTelemetryQualitySummary,
   DEFAULT_GHOST_PACER_CONFIG,
   evaluateGhostComparison,
   evaluateGhostInstantPowerW,
@@ -17,6 +19,8 @@ import {
   simulateGhostFinishDurationSec,
 } from './timeTrialPhysics';
 import { parseGradientSegmentsText } from './gpxCourseParser';
+import { buildTimeTrialTCXString } from './tcxExport';
+import { computeGroupStudySummary } from './groupStudyAnalysis';
 import { SOFTWARE_ATTRIBUTION_LINE, SOFTWARE_VERSION } from './labBranding';
 
 export interface GoldenCheckItem {
@@ -394,6 +398,85 @@ export function runGoldenValidationSuite(): GoldenValidationReport {
       Boolean(ghostDeception) &&
       ghostDeception?.baselineLabel === 'Your Baseline' &&
       approxEqual(ghostDeception?.ghostPowerW ?? 0, 260, 1),
+  });
+
+  // Suite 5: Dual-Recording Pedal QC, Group Mean ± SD Overlay & TCX Export
+  const dualSamples: TelemetrySample[] = flat.samples.slice(0, 50).map((s, idx) => ({
+    ...s,
+    // Trainer 250 W vs reference pedal alternating 244 W & 246 W => mean bias +5.0 W (+2.04%), RMS ~5.10 W
+    pedalPowerW: idx % 2 === 0 ? 244 : 246,
+    pedalCadenceRpm: 90,
+  }));
+  const dualQc = computeTelemetryQualitySummary(dualSamples, 5, 0, 0, 'Assioma Duo Ref');
+  checks.push({
+    id: 'dual-pedal-qc',
+    suite: 'Ref #5: Dual-Rec, Group & TCX',
+    metric: 'Dual-Recording Pedal Bias & RMS',
+    expected: '+5.0 W (+2.04%) · RMS 5.1 W',
+    actual: `${dualQc.dualPedalMeanBiasW?.toFixed(1) ?? 'n/a'} W (${dualQc.dualPedalMeanBiasPct?.toFixed(2) ?? 'n/a'}%) · RMS ${dualQc.dualPedalRmsDiffW?.toFixed(1) ?? 'n/a'} W`,
+    tolerance: '±0.2 W / ±0.1%',
+    passed:
+      dualQc.dualPedalDeviceName === 'Assioma Duo Ref' &&
+      dualQc.dualPedalSamples === 50 &&
+      approxEqual(dualQc.dualPedalMeanBiasW ?? NaN, 5.0, 0.2) &&
+      approxEqual(dualQc.dualPedalMeanBiasPct ?? NaN, 2.04, 0.1) &&
+      approxEqual(dualQc.dualPedalRmsDiffW ?? NaN, Math.sqrt(26), 0.2),
+  });
+
+  const makeRefSession = (
+    id: string,
+    subject: SubjectProfile,
+    config: TimeTrialConfig,
+    samples: TelemetrySample[],
+    ttAnalysis: ReturnType<typeof analyzeTimeTrialSession>
+  ): RecordedSession => ({
+    id,
+    createdAtIso: '2026-01-15T12:00:00.000Z',
+    protocolName: config.name,
+    protocolMode: 'time-trial',
+    trialConfig: config,
+    deviceName: 'Golden Simulator',
+    deviceType: 'simulator',
+    subject,
+    stages: [],
+    samples,
+    gearShiftEvents: [],
+    ttAnalysis,
+  });
+
+  const refSess1 = makeRefSession('ref-1', flat.subject, flat.config, flat.samples, flatAnalysis);
+  const refSess2 = makeRefSession('ref-2', roll.subject, roll.config, roll.samples, rollAnalysis);
+  const groupSummary = computeGroupStudySummary([refSess1, refSess2], 'Reference Cohort');
+  const firstHalfBinMean =
+    groupSummary.bins.slice(0, 10).reduce((acc, b) => acc + b.pctMeanPower.mean, 0) / 10;
+  const secondHalfBinMean =
+    groupSummary.bins.slice(10, 20).reduce((acc, b) => acc + b.pctMeanPower.mean, 0) / 10;
+  checks.push({
+    id: 'group-mean-sd',
+    suite: 'Ref #5: Dual-Rec, Group & TCX',
+    metric: 'Group Mean ± SD (20 × 5% Bins)',
+    expected: 'n=2 · Mean 250.0 W · 97.0%→103.0%',
+    actual: `n=${groupSummary.sessionCount} · ${groupSummary.meanPowerW.mean.toFixed(1)}±${groupSummary.meanPowerW.sd.toFixed(1)} W · ${firstHalfBinMean.toFixed(1)}%→${secondHalfBinMean.toFixed(1)}%`,
+    tolerance: '±1.0 W & 2nd half > 1st half + 5%',
+    passed:
+      groupSummary.sessionCount === 2 &&
+      groupSummary.bins.length === 20 &&
+      approxEqual(groupSummary.meanPowerW.mean, 250, 1.0) &&
+      secondHalfBinMean > firstHalfBinMean + 5,
+  });
+
+  const tcxXml = buildTimeTrialTCXString(refSess1);
+  const hasTcxRoot = tcxXml.includes('<TrainingCenterDatabase') && tcxXml.includes('Sport="Biking"');
+  const hasWatts = tcxXml.includes('<ns3:Watts>250</ns3:Watts>');
+  const trackpointMatches = tcxXml.match(/<Trackpoint>/g)?.length ?? 0;
+  checks.push({
+    id: 'tcx-export-xml',
+    suite: 'Ref #5: Dual-Rec, Group & TCX',
+    metric: 'Garmin TCX v2 XML Trackpoints',
+    expected: 'Valid TCX v2 · 250 W · >500 1Hz pts',
+    actual: `${hasTcxRoot ? 'TCX v2' : 'Invalid'} · ${hasWatts ? 'Watts OK' : 'No Watts'} · ${trackpointMatches} pts`,
+    tolerance: 'exact schema tags & >500 pts',
+    passed: hasTcxRoot && hasWatts && trackpointMatches > 500,
   });
 
   const passedCount = checks.filter((c) => c.passed).length;

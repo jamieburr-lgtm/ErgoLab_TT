@@ -2,12 +2,15 @@ import React, { useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  Award,
   Building2,
   ChevronDown,
   ChevronUp,
   Download,
+  FileCode2,
   FileJson,
   GitCompare,
+  Play,
   Printer,
   ShieldCheck,
   Table2,
@@ -22,6 +25,7 @@ import {
   formatRpeScaleLabel,
   formatTrialClock,
 } from '../utils/timeTrialPhysics';
+import { exportTimeTrialSessionToTCX } from '../utils/tcxExport';
 import { TelemetryChart } from './TelemetryChart';
 import { MatchedPacingComparison } from './MatchedPacingComparison';
 import { NumericInput } from './NumericInput';
@@ -40,6 +44,7 @@ interface AnalysisViewProps {
   onOpenLabBranding: () => void;
   onSelectSession: (id: string) => void;
   onUpdateSessionSubject: (sessionId: string, updatedSubject: SubjectProfile) => void;
+  onStartDemoRide?: () => void;
 }
 
 export const AnalysisView: React.FC<AnalysisViewProps> = ({
@@ -49,8 +54,10 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
   onOpenLabBranding,
   onSelectSession,
   onUpdateSessionSubject,
+  onStartDemoRide,
 }) => {
   const [analysisMode, setAnalysisMode] = useState<'single' | 'pacing-compare'>('single');
+  const [reportLayout, setReportLayout] = useState<'research' | 'handout'>('research');
   const [compareSessionId, setCompareSessionId] = useState<string>('');
   const [trialWindowOnly, setTrialWindowOnly] = useState(true);
   const [showGearLog, setShowGearLog] = useState(false);
@@ -121,7 +128,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
     return (
       <div className="space-y-4">
         {allSessions.length >= 2 && modeSwitcherBar}
-        <div className="rounded-lg bg-white dark:bg-[#141418] border border-neutral-200 dark:border-neutral-800 p-12 text-center space-y-2">
+        <div className="rounded-lg bg-white dark:bg-[#141418] border border-neutral-200 dark:border-neutral-800 p-12 text-center space-y-3">
           <Activity className="w-8 h-8 mx-auto text-neutral-400" />
           <h2 className="text-sm font-semibold text-neutral-900 dark:text-white">
             No Time Trial Selected
@@ -130,6 +137,18 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
             Run a Time Trial on the Console tab (using your paired bike or the built-in Bench
             Simulator) to inspect Normalized Power, pacing splits, and recorded gear shifts.
           </p>
+          {onStartDemoRide && (
+            <div className="pt-1">
+              <button
+                type="button"
+                onClick={onStartDemoRide}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#9B1B2B] hover:bg-[#B22234] text-white text-xs font-semibold transition-colors"
+              >
+                <Play className="w-3.5 h-3.5" />
+                Try 60s Guided Demo Ride
+              </button>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -226,6 +245,31 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex items-center p-0.5 rounded-md bg-neutral-100 dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 text-[11px] font-medium">
+            <button
+              type="button"
+              onClick={() => setReportLayout('research')}
+              className={`px-2 py-1 rounded transition-colors ${
+                reportLayout === 'research'
+                  ? 'bg-white dark:bg-[#1C1C22] text-neutral-900 dark:text-white shadow-2xs'
+                  : 'text-neutral-500 hover:text-neutral-900 dark:hover:text-white'
+              }`}
+            >
+              Research Report
+            </button>
+            <button
+              type="button"
+              onClick={() => setReportLayout('handout')}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded transition-colors ${
+                reportLayout === 'handout'
+                  ? 'bg-white dark:bg-[#1C1C22] text-[#9B1B2B] dark:text-[#E64559] shadow-2xs font-semibold'
+                  : 'text-neutral-500 hover:text-neutral-900 dark:hover:text-white'
+              }`}
+            >
+              <Award className="w-3 h-3" />
+              Athlete Handout
+            </button>
+          </div>
           <button
             type="button"
             onClick={onOpenLabBranding}
@@ -240,7 +284,16 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border border-neutral-300 dark:border-neutral-700 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800"
           >
             <Download className="w-3.5 h-3.5" />
-            Export CSV
+            CSV
+          </button>
+          <button
+            type="button"
+            onClick={() => exportTimeTrialSessionToTCX(session)}
+            title="Export standard Garmin TCX file for GoldenCheetah, TrainingPeaks, WKO5, and Strava"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border border-neutral-300 dark:border-neutral-700 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+          >
+            <FileCode2 className="w-3.5 h-3.5" />
+            TCX
           </button>
           {allSessions.length > 1 && (
             <button
@@ -267,10 +320,19 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-950 text-xs font-semibold hover:opacity-90"
           >
             <Printer className="w-3.5 h-3.5" />
-            Print / PDF
+            {reportLayout === 'handout' ? 'Print 1-Page Handout' : 'Print / PDF'}
           </button>
         </div>
       </div>
+
+      {reportLayout === 'handout' ? (
+        <AthleteHandoutSheet
+          session={session}
+          compareSession={compareSession}
+          labBranding={labBranding}
+        />
+      ) : (
+        <>
 
       {/* Primary Time Trial KPI Summary Cards */}
       <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3">
@@ -572,6 +634,22 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
                   bias · RMS {session.qcStamp.telemetryQuality.rmsPowerTrackingErrorW.toFixed(1)} W
                 </span>
               )}
+              {typeof session.qcStamp.telemetryQuality.dualPedalMeanBiasW === 'number' && (
+                <span>
+                  Dual Pedals
+                  {session.qcStamp.telemetryQuality.dualPedalDeviceName
+                    ? ` (${session.qcStamp.telemetryQuality.dualPedalDeviceName})`
+                    : ''}
+                  :{' '}
+                  <strong className="text-neutral-800 dark:text-neutral-200 font-semibold">
+                    {session.qcStamp.telemetryQuality.dualPedalMeanBiasW >= 0 ? '+' : ''}
+                    {session.qcStamp.telemetryQuality.dualPedalMeanBiasW.toFixed(1)} W (
+                    {(session.qcStamp.telemetryQuality.dualPedalMeanBiasPct ?? 0) >= 0 ? '+' : ''}
+                    {(session.qcStamp.telemetryQuality.dualPedalMeanBiasPct ?? 0).toFixed(1)}%)
+                  </strong>{' '}
+                  · RMS {(session.qcStamp.telemetryQuality.dualPedalRmsDiffW ?? 0).toFixed(1)} W
+                </span>
+              )}
               {session.qcStamp.telemetryQuality.tabHiddenCount > 0 ? (
                 <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 font-semibold">
                   <AlertTriangle className="w-3 h-3" />
@@ -784,9 +862,222 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
         <span>{SOFTWARE_ATTRIBUTION_LINE}</span>
         <span>Session ID: {session.id}</span>
       </div>
+        </>
+      )}
     </div>
   );
 };
+
+/**
+ * Clean 1-Page Participant Feedback Sheet ("Athlete Handout")
+ * Strips firmware, BLE freshness, and raw audit tables so athletes leave with an inspiring,
+ * easy-to-read performance summary card ready for PDF export or single-page printing.
+ */
+function AthleteHandoutSheet({
+  session,
+  compareSession,
+  labBranding,
+}: {
+  session: RecordedSession;
+  compareSession: RecordedSession | null;
+  labBranding: LabBrandingConfig;
+}) {
+  const a = session.ttAnalysis;
+  const sub = session.subject;
+  const cmpA = compareSession?.ttAnalysis ?? null;
+  const maxSplitPower = Math.max(1, ...a.splits.map((s) => s.meanPowerW));
+
+  const pacingVerdict =
+    a.pacingSplitPct >= 2.5
+      ? `Negative Split (+${a.pacingSplitPct.toFixed(1)}% stronger in the 2nd half — strong finishing kick)`
+      : a.pacingSplitPct <= -4.0
+        ? `Fast Start (${a.pacingSplitPct.toFixed(1)}% fade in the 2nd half — room to pace more evenly early)`
+        : `Even Pacing (${a.pacingSplitPct >= 0 ? '+' : ''}${a.pacingSplitPct.toFixed(1)}% 2nd vs 1st half — textbook time-trial control)`;
+
+  const courseName =
+    session.trialConfig.courseProfile === 'custom' && session.trialConfig.customCourse
+      ? session.trialConfig.customCourse.name
+      : session.trialConfig.courseProfile === 'rolling'
+        ? 'Rolling Hills'
+        : session.trialConfig.courseProfile === 'climb'
+          ? `Climb (${session.trialConfig.baseGradePct.toFixed(1)}%)`
+          : 'Flat Course';
+
+  return (
+    <article className="max-w-3xl mx-auto rounded-lg bg-white dark:bg-[#141418] border border-neutral-200 dark:border-neutral-800 p-6 sm:p-8 space-y-6 print:border-0 print:p-0 print:max-w-none">
+      {/* Header */}
+      <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-neutral-200 dark:border-neutral-800">
+        <div className="flex items-center gap-3">
+          {labBranding.showGuelphCrest && (
+            <img
+              src="/assets/aistudio/HPL_Logo_847fa1d2.jpg"
+              alt={ORIGIN_LAB_FULL}
+              className="h-11 w-auto object-contain rounded bg-white p-1 border border-neutral-200"
+            />
+          )}
+          <div>
+            <div className="text-[11px] font-mono uppercase tracking-wider text-[#9B1B2B] dark:text-[#E64559] font-semibold">
+              {getDisplayLabTitle(labBranding)} · Participant Performance Summary
+            </div>
+            <h2 className="text-2xl font-bold text-neutral-900 dark:text-white tracking-tight mt-0.5">
+              {sub.name || sub.subjectId || 'Athlete'}
+            </h2>
+            <div className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
+              {session.protocolName} · {courseName}
+              {sub.visitCondition ? ` · ${sub.visitCondition}` : ''}
+            </div>
+          </div>
+        </div>
+        <div className="text-right text-xs font-mono text-neutral-500 dark:text-neutral-400">
+          <div className="font-semibold text-neutral-800 dark:text-neutral-200">
+            {new Date(session.createdAtIso).toLocaleDateString(undefined, {
+              year: 'numeric',
+              month: 'long',
+              day: 'numeric',
+            })}
+          </div>
+          <div>
+            {sub.weightKg.toFixed(1)} kg · {Math.round(sub.heightCm || 176)} cm
+          </div>
+        </div>
+      </div>
+
+      {/* Matched Pre vs Post Improvement Callout (when an overlay trial is chosen) */}
+      {cmpA && compareSession && (
+        <div className="rounded-md bg-emerald-500/10 border border-emerald-500/30 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="text-[11px] font-mono uppercase tracking-wider text-emerald-700 dark:text-emerald-300 font-semibold">
+              Comparison vs. {compareSession.subject.visitCondition || new Date(compareSession.createdAtIso).toLocaleDateString()}
+            </div>
+            <div className="text-sm font-semibold text-neutral-900 dark:text-white mt-0.5">
+              {a.trialDurationSec - cmpA.trialDurationSec <= 0
+                ? `${Math.abs(a.trialDurationSec - cmpA.trialDurationSec).toFixed(1)}s faster finish`
+                : `+${(a.trialDurationSec - cmpA.trialDurationSec).toFixed(1)}s finish time`}{' '}
+              · {a.meanPowerW - cmpA.meanPowerW >= 0 ? '+' : ''}
+              {(a.meanPowerW - cmpA.meanPowerW).toFixed(0)} W avg power ·{' '}
+              {a.meanPowerRelativeWkg - cmpA.meanPowerRelativeWkg >= 0 ? '+' : ''}
+              {(a.meanPowerRelativeWkg - cmpA.meanPowerRelativeWkg).toFixed(2)} W/kg
+            </div>
+          </div>
+          <div className="text-xs font-mono text-emerald-700 dark:text-emerald-300">
+            Speed {a.meanSpeedKph - cmpA.meanSpeedKph >= 0 ? '+' : ''}
+            {(a.meanSpeedKph - cmpA.meanSpeedKph).toFixed(1)} km/h
+          </div>
+        </div>
+      )}
+
+      {/* 4 Big Athlete-Friendly Hero Metrics */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
+        <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-neutral-900/50 p-4">
+          <div className="text-[11px] font-mono uppercase text-neutral-500">Finish Time</div>
+          <div className="text-2xl font-mono font-bold tabular-nums text-neutral-900 dark:text-white mt-1">
+            {formatTrialClock(a.trialDurationSec, true)}
+          </div>
+          <div className="text-xs text-neutral-500 mt-1">{a.totalDistanceKm.toFixed(2)} km</div>
+        </div>
+        <div className="rounded-lg border border-[#9B1B2B]/30 bg-[#9B1B2B]/6 p-4">
+          <div className="text-[11px] font-mono uppercase text-[#9B1B2B] dark:text-[#E64559]">
+            Average Power
+          </div>
+          <div className="text-2xl font-mono font-bold tabular-nums text-[#9B1B2B] dark:text-[#E64559] mt-1">
+            {a.meanPowerW.toFixed(0)} <span className="text-sm font-normal">W</span>
+          </div>
+          <div className="text-xs font-mono font-semibold text-neutral-700 dark:text-neutral-300 mt-1">
+            {a.meanPowerRelativeWkg.toFixed(2)} W/kg
+          </div>
+        </div>
+        <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-neutral-900/50 p-4">
+          <div className="text-[11px] font-mono uppercase text-neutral-500">Average Speed</div>
+          <div className="text-2xl font-mono font-bold tabular-nums text-emerald-600 dark:text-emerald-400 mt-1">
+            {a.meanSpeedKph.toFixed(1)} <span className="text-sm font-normal">km/h</span>
+          </div>
+          <div className="text-xs text-neutral-500 mt-1">Top {a.peakSpeedKph.toFixed(1)} km/h</div>
+        </div>
+        <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-neutral-900/50 p-4">
+          <div className="text-[11px] font-mono uppercase text-neutral-500">Normalized &amp; Peak</div>
+          <div className="text-2xl font-mono font-bold tabular-nums text-neutral-900 dark:text-white mt-1">
+            {a.normalizedPowerW.toFixed(0)} <span className="text-sm font-normal">W NP</span>
+          </div>
+          <div className="text-xs text-neutral-500 mt-1">
+            5s Peak {Math.round(a.peakPower5sW)} W · {a.totalWorkKj.toFixed(0)} kJ
+          </div>
+        </div>
+      </div>
+
+      {/* Visual Pacing Strategy Bars */}
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-neutral-500 dark:text-neutral-400">
+            Pacing Breakdown Across the Ride
+          </h3>
+          <span className="text-xs font-medium text-neutral-800 dark:text-neutral-200">
+            {pacingVerdict}
+          </span>
+        </div>
+
+        <div className="space-y-2">
+          {a.splits.map((sp) => {
+            const widthPct = Math.max(8, Math.min(100, (sp.meanPowerW / maxSplitPower) * 100));
+            return (
+              <div key={sp.label} className="grid grid-cols-[72px_1fr_130px] items-center gap-3 text-xs font-mono">
+                <span className="font-semibold text-neutral-700 dark:text-neutral-300">
+                  {sp.label}
+                </span>
+                <div className="h-5 rounded bg-neutral-100 dark:bg-neutral-900 overflow-hidden relative">
+                  <div
+                    className="h-full rounded bg-[#9B1B2B] dark:bg-[#C92A3E]"
+                    style={{ width: `${widthPct}%` }}
+                  />
+                </div>
+                <span className="text-right tabular-nums text-neutral-800 dark:text-neutral-200">
+                  <strong>{sp.meanPowerW.toFixed(0)} W</strong>{' '}
+                  <span className="text-neutral-500">({sp.meanSpeedKph.toFixed(1)} km/h)</span>
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Physiological Effort & Coach Notes */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-neutral-200 dark:border-neutral-800 text-xs">
+        <div className="rounded-md bg-neutral-50 dark:bg-neutral-900/50 p-3">
+          <div className="text-[11px] font-mono text-neutral-500">Cadence &amp; Gearing</div>
+          <div className="font-semibold text-neutral-900 dark:text-white mt-0.5">
+            {a.meanCadenceRpm.toFixed(0)} RPM avg · Top gear {a.mostUsedGear}
+          </div>
+          <div className="text-[11px] text-neutral-500 mt-0.5">
+            Peak {a.peakCadenceRpm} RPM · {a.totalGearShifts} gear shifts
+          </div>
+        </div>
+        <div className="rounded-md bg-neutral-50 dark:bg-neutral-900/50 p-3">
+          <div className="text-[11px] font-mono text-neutral-500">Heart Rate &amp; Effort</div>
+          <div className="font-semibold text-neutral-900 dark:text-white mt-0.5">
+            {a.meanHrBpm > 0 ? `${a.meanHrBpm} BPM avg / ${a.peakHrBpm} max` : 'HR Not Recorded'}
+          </div>
+          <div className="text-[11px] text-neutral-500 mt-0.5">
+            {sub.rpeBorg != null
+              ? `RPE ${sub.rpeBorg} (${formatRpeScaleLabel(sub.rpeScale)})`
+              : 'RPE not logged'}
+            {sub.lactatePostMmol != null ? ` · Lactate ${sub.lactatePostMmol.toFixed(1)} mmol/L` : ''}
+          </div>
+        </div>
+        <div className="rounded-md bg-neutral-50 dark:bg-neutral-900/50 p-3">
+          <div className="text-[11px] font-mono text-neutral-500">Notes</div>
+          <div className="text-neutral-800 dark:text-neutral-200 mt-0.5 leading-relaxed">
+            {sub.notes?.trim() || 'Strong effort! Compare this summary with future trials to track pacing and W/kg gains.'}
+          </div>
+        </div>
+      </div>
+
+      {/* Subtle footer */}
+      <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800 text-[10px] font-mono text-neutral-400 flex flex-wrap justify-between gap-2">
+        <span>{getDisplayLabTitle(labBranding)} · Generated with ErgoLab TT</span>
+        <span>{new Date(session.createdAtIso).toLocaleDateString()}</span>
+      </div>
+    </article>
+  );
+}
 
 function SummaryStat({
   label,

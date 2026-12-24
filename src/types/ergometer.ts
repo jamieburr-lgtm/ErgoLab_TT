@@ -319,6 +319,16 @@ export interface TelemetryQualitySummary {
   meanPowerTrackingErrorW?: number | null;
   /** Root-mean-square tracking deviation between Measured and Commanded Power in Watts */
   rmsPowerTrackingErrorW?: number | null;
+  /** Secondary BLE power meter name when live dual-recording was active */
+  dualPedalDeviceName?: string;
+  /** Number of paired samples where both Trainer Power and Secondary Power Pedals were active (>20 W) */
+  dualPedalSamples?: number;
+  /** Signed mean difference (Trainer Power - Pedal Power) in Watts */
+  dualPedalMeanBiasW?: number | null;
+  /** Signed mean percentage difference ((Trainer - Pedal) / Pedal * 100) */
+  dualPedalMeanBiasPct?: number | null;
+  /** Root-mean-square difference between Trainer Power and Pedal Power in Watts */
+  dualPedalRmsDiffW?: number | null;
 }
 
 export interface SessionQcStamp {
@@ -372,6 +382,10 @@ export interface TelemetrySample {
   isNewPacket?: boolean;
   /** Age in milliseconds of the underlying sensor packet when sampled */
   packetAgeMs?: number;
+  /** Optional secondary BLE power meter (e.g. Assioma / Rally pedals) live dual-recorded power in Watts */
+  pedalPowerW?: number;
+  /** Optional secondary BLE power meter cadence in RPM */
+  pedalCadenceRpm?: number;
 }
 
 export interface TimeTrialSplit {
@@ -526,6 +540,10 @@ export interface ErgometerLiveReading {
   commandedWatts?: number;
   /** Monotonic sequence counter incremented whenever a new sensor packet arrives */
   packetSeq?: number;
+  /** Secondary BLE power meter live dual-recorded power (W) when paired */
+  pedalPowerW?: number;
+  /** Secondary BLE power meter live cadence (RPM) when paired */
+  pedalCadenceRpm?: number;
 }
 
 export interface ErgometerCalibration {

@@ -46,6 +46,8 @@ interface HardwareModalProps {
   deviceInfo?: DeviceHardwareInfo | null;
   hrState: ConnectionState;
   hrName: string;
+  pedalState?: ConnectionState;
+  pedalName?: string;
   calibration: ErgometerCalibration;
   onUpdateCalibration: (next: ErgometerCalibration) => void;
   onConnectWahoo: () => void;
@@ -56,6 +58,8 @@ interface HardwareModalProps {
   onDisconnectBike: () => void;
   onConnectHr: () => void;
   onDisconnectHr: () => void;
+  onConnectDualPedals?: () => void;
+  onDisconnectDualPedals?: () => void;
   commandLogs: HardwareCommandEntry[];
   onClearLogs: () => void;
   onOpenTorqueVerification: () => void;
@@ -74,6 +78,8 @@ export const HardwareModal: React.FC<HardwareModalProps> = ({
   deviceInfo,
   hrState,
   hrName,
+  pedalState = 'disconnected',
+  pedalName = '',
   calibration,
   onUpdateCalibration,
   onConnectWahoo,
@@ -84,6 +90,8 @@ export const HardwareModal: React.FC<HardwareModalProps> = ({
   onDisconnectBike,
   onConnectHr,
   onDisconnectHr,
+  onConnectDualPedals,
+  onDisconnectDualPedals,
   commandLogs,
   onClearLogs,
   onOpenTorqueVerification,
@@ -375,6 +383,51 @@ export const HardwareModal: React.FC<HardwareModalProps> = ({
                   </button>
                 )}
               </div>
+
+              {/* Secondary BLE Power Meter for Live Dual-Recording (Assioma, Garmin Rally, Stages, Quarq) */}
+              {onConnectDualPedals && onDisconnectDualPedals && (
+                <div className="p-4 rounded-md bg-neutral-50 dark:bg-[#0B0B0E] border border-neutral-200 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex items-start gap-3">
+                    <Gauge className="w-4 h-4 text-amber-500 mt-0.5 shrink-0" />
+                    <div>
+                      <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                        Live Dual-Recording Power Pedals (BLE 0x1818)
+                      </div>
+                      <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        {pedalState === 'connected' ? (
+                          <span className="font-mono text-emerald-700 dark:text-emerald-400">
+                            Connected: {pedalName} · Pedals{' '}
+                            {Math.round(liveReading.pedalPowerW ?? 0)} W vs Trainer{' '}
+                            {Math.round(liveReading.powerW)} W (Δ{' '}
+                            {liveReading.powerW - (liveReading.pedalPowerW ?? 0) >= 0 ? '+' : ''}
+                            {Math.round(liveReading.powerW - (liveReading.pedalPowerW ?? 0))} W)
+                          </span>
+                        ) : (
+                          'Stream secondary power pedals (Assioma, Garmin Rally, Stages, SRM) side-by-side with the trainer throughout the full time trial'
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  {pedalState === 'connected' ? (
+                    <button
+                      type="button"
+                      onClick={onDisconnectDualPedals}
+                      className="px-3 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800 whitespace-nowrap"
+                    >
+                      Disconnect Pedals
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={onConnectDualPedals}
+                      disabled={!bleAvailable || pedalState === 'connecting'}
+                      className="px-3.5 py-2 text-xs font-semibold rounded-md border border-amber-500/50 bg-amber-500/10 text-amber-800 dark:text-amber-300 hover:bg-amber-500/20 transition-colors disabled:opacity-50 whitespace-nowrap"
+                    >
+                      {pedalState === 'connecting' ? 'Scanning…' : 'Pair Power Pedals'}
+                    </button>
+                  )}
+                </div>
+              )}
             </>
           )}
 

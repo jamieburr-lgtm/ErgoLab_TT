@@ -249,16 +249,14 @@ const _tmpCamTarget = new THREE.Vector3();
 const _tmpCamLook = new THREE.Vector3();
 const _tmpWorldPos = new THREE.Vector3();
 
-function detectSoftwareWebGL(): boolean {
+function isSoftwareWebGLContext(gl: WebGLRenderingContext | WebGL2RenderingContext | null): boolean {
+  if (!gl) return true;
   try {
-    const canvas = document.createElement('canvas');
-    const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
-    if (!gl) return true;
     const dbg = gl.getExtension('WEBGL_debug_renderer_info');
-    const renderer = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) : '';
-    const isSoft = /SwiftShader|llvmpipe|Software|Mesa OffScreen/i.test(renderer);
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
-    return isSoft;
+    const renderer = dbg
+      ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL))
+      : String(gl.getParameter(gl.RENDERER) || '');
+    return /SwiftShader|llvmpipe|Software|Mesa OffScreen/i.test(renderer);
   } catch {
     return false;
   }
@@ -2639,13 +2637,12 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
     if (!container) return;
 
     const palette = WORLD_PALETTES[routeEnvironment] ?? WORLD_PALETTES.alpine;
-    const isSoftwareGl = detectSoftwareWebGL();
     let disposed = false;
 
     let renderer: THREE.WebGLRenderer;
     try {
       renderer = new THREE.WebGLRenderer({
-        antialias: !isSoftwareGl,
+        antialias: true,
         powerPreference: 'high-performance',
         stencil: false,
       });
@@ -2654,13 +2651,14 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
       return;
     }
 
+    const isSoftwareGl = isSoftwareWebGLContext(renderer.getContext());
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isSoftwareGl ? 1 : 2));
     renderer.setSize(container.clientWidth || 1280, container.clientHeight || 720);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = routeEnvironment === 'sunset' ? 1.12 : 1.06;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.shadowMap.enabled = !isSoftwareGl;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.type = THREE.PCFShadowMap;
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
 

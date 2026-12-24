@@ -1,17 +1,16 @@
 import { createRoot } from 'react-dom/client';
-import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import { StandaloneAthleteHud } from './components/StandaloneAthleteHud.tsx';
 import { isStandaloneHudWindow } from './utils/hudBroadcast.ts';
 import { initAnalytics } from './utils/analytics.ts';
+import { initPwaUpdateManager } from './utils/pwaUpdateManager.ts';
 import './index.css';
 
-// Register offline-capable service worker so the app runs offline on PC once installed/cached
-registerSW({
-  immediate: true,
-});
-
 const standaloneHud = isStandaloneHudWindow();
+
+// Register offline-capable service worker with lab-safe auto-update policy
+// (auto-updates on by default when idle; always paused during active trials or when frozen)
+initPwaUpdateManager({ allowAutoReload: !standaloneHud });
 initAnalytics({ skipSessionLaunch: standaloneHud });
 
 createRoot(document.getElementById('root')!).render(

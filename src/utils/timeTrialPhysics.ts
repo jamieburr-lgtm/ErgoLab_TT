@@ -830,7 +830,8 @@ export function computeTelemetryQualitySummary(
   samples: TelemetrySample[],
   configuredHz: number,
   tabHiddenCount = 0,
-  tabHiddenDurationMs = 0
+  tabHiddenDurationMs = 0,
+  dualPedalDeviceName?: string
 ): TelemetryQualitySummary {
   const totalSamples = samples.length;
   if (totalSamples === 0) {
@@ -847,6 +848,11 @@ export function computeTelemetryQualitySummary(
       trackingSampleCount: 0,
       meanPowerTrackingErrorW: null,
       rmsPowerTrackingErrorW: null,
+      ...(dualPedalDeviceName ? { dualPedalDeviceName } : {}),
+      dualPedalSamples: 0,
+      dualPedalMeanBiasW: null,
+      dualPedalMeanBiasPct: null,
+      dualPedalRmsDiffW: null,
     };
   }
   let freshSamples = 0;
@@ -854,6 +860,10 @@ export function computeTelemetryQualitySummary(
   let trackingSampleCount = 0;
   let sumErrW = 0;
   let sumSqErrW = 0;
+  let dualPedalSamples = 0;
+  let sumPedalDiffW = 0;
+  let sumPedalSqDiffW = 0;
+  let sumPedalPowerW = 0;
   for (let i = 0; i < totalSamples; i++) {
     const s = samples[i];
     if (s.isNewPacket !== false) freshSamples += 1;
@@ -866,10 +876,25 @@ export function computeTelemetryQualitySummary(
       sumSqErrW += err * err;
       trackingSampleCount += 1;
     }
+    if (typeof s.pedalPowerW === 'number' && s.pedalPowerW > 20 && s.powerW > 20) {
+      const diff = s.powerW - s.pedalPowerW;
+      sumPedalDiffW += diff;
+      sumPedalSqDiffW += diff * diff;
+      sumPedalPowerW += s.pedalPowerW;
+      dualPedalSamples += 1;
+    }
   }
   const repeatedSamples = totalSamples - freshSamples;
   const spanSec = Math.max(0.2, samples[totalSamples - 1].elapsedSec - samples[0].elapsedSec);
   const effectiveHz = freshSamples / spanSec;
+  const dualBiasW =
+    dualPedalSamples >= 5 ? Number((sumPedalDiffW / dualPedalSamples).toFixed(1)) : null;
+  const dualBiasPct =
+    dualPedalSamples >= 5 && sumPedalPowerW > 0
+      ? Number(((sumPedalDiffW / sumPedalPowerW) * 100).toFixed(2))
+      : null;
+  const dualRmsW =
+    dualPedalSamples >= 5 ? Number(Math.sqrt(sumPedalSqDiffW / dualPedalSamples).toFixed(1)) : null;
 
   return {
     configuredHz,
@@ -886,6 +911,11 @@ export function computeTelemetryQualitySummary(
       trackingSampleCount >= 5 ? Number((sumErrW / trackingSampleCount).toFixed(1)) : null,
     rmsPowerTrackingErrorW:
       trackingSampleCount >= 5 ? Number(Math.sqrt(sumSqErrW / trackingSampleCount).toFixed(1)) : null,
+    ...(dualPedalDeviceName ? { dualPedalDeviceName } : {}),
+    dualPedalSamples,
+    dualPedalMeanBiasW: dualBiasW,
+    dualPedalMeanBiasPct: dualBiasPct,
+    dualPedalRmsDiffW: dualRmsW,
   };
 }
 
@@ -1373,7 +1403,7 @@ export function buildTimeTrialSessionCSVString(session: RecordedSession): string
     ),
     '',
     '# High-Frequency Time-Series Telemetry',
-    'Elapsed (s),Stage,Progress (%),Distance (km),Work (kJ),Power (W),Commanded Power (W),Relative Power (W/kg),Speed (km/h),Cadence (RPM),Heart Rate (BPM),Torque (N*m),Target Torque (N*m),Gear Index,Gear Ratio,Grade (%),New Packet,Packet Age (ms)',
+    'Elapsed (s),Stage,Progress (%),Distance (km),Work (kJ),Power (W),Commanded Power (W),Dual Pedal Power (W),Trainer-Pedal Delta (W),Relative Power (W/kg),Speed (km/h),Cadence (RPM),Heart Rate (BPM),Torque (N*m),Target Torque (N*m),Gear Index,Gear Ratio,Grade (%),New Packet,Packet Age (ms)',
     ...session.samples.map((s) =>
       [
         s.elapsedSec.toFixed(3),
@@ -1383,6 +1413,8 @@ export function buildTimeTrialSessionCSVString(session: RecordedSession): string
         s.cumulativeWorkKj.toFixed(3),
         s.powerW.toFixed(1),
         s.commandedWatts === undefined ? '' : s.commandedWatts.toFixed(1),
+        s.pedalPowerW === undefined ? '' : s.pedalPowerW.toFixed(1),
+        s.pedalPowerW === undefined ? '' : (s.powerW - s.pedalPowerW).toFixed(1),
         (s.powerW / Math.max(1, subject.weightKg)).toFixed(2),
         s.speedKph.toFixed(2),
         s.cadenceRpm.toFixed(1),
@@ -1481,6 +1513,10 @@ export function exportAllTimeTrialSessionsMasterCSV(sessions: RecordedSession[])
     'Effective Hz',
     'Max Packet Gap (ms)',
     'Load Tracking RMS (W)',
+    'Dual Pedal Device',
+    'Dual Pedal Bias (W)',
+    'Dual Pedal Bias (%)',
+    'Dual Pedal RMS (W)',
     'Tab Hidden Count',
     'QC Torque Check',
     'QC Pedal Check',
@@ -1556,6 +1592,10 @@ export function exportAllTimeTrialSessionsMasterCSV(sessions: RecordedSession[])
       tq ? tq.effectiveHz : '',
       tq ? tq.maxPacketGapMs : '',
       tq && typeof tq.rmsPowerTrackingErrorW === 'number' ? tq.rmsPowerTrackingErrorW : '',
+      escapeCsv(tq?.dualPedalDeviceName || ''),
+      tq && typeof tq.dualPedalMeanBiasW === 'number' ? tq.dualPedalMeanBiasW : '',
+      tq && typeof tq.dualPedalMeanBiasPct === 'number' ? tq.dualPedalMeanBiasPct : '',
+      tq && typeof tq.dualPedalRmsDiffW === 'number' ? tq.dualPedalRmsDiffW : '',
       tq ? tq.tabHiddenCount : '',
       escapeCsv(torqueQc),
       escapeCsv(pedalQc),

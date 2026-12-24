@@ -99,6 +99,7 @@ export interface ErgometerCallbacks {
   onReading: (reading: ErgometerLiveReading) => void;
   onBikeStatusChange: (state: ConnectionState, deviceName: string, driver: ErgometerDriverType | null, errorMsg?: string) => void;
   onHrStatusChange: (state: ConnectionState, deviceName: string) => void;
+  onPedalStatusChange?: (state: ConnectionState, deviceName: string) => void;
   onLog: (entry: HardwareCommandEntry) => void;
   onCapabilitiesDetected?: (caps: FtmsCapabilities | null) => void;
   onDeviceInfoDetected?: (info: DeviceHardwareInfo | null) => void;
@@ -134,6 +135,15 @@ export class ErgometerManager {
 
   private hrDevice: BLEDevice | null = null;
   private hrChar: BLECharacteristic | null = null;
+
+  // Secondary BLE Cycling Power Meter (0x1818) for live dual-recording (e.g. Assioma / Garmin Rally)
+  private pedalDevice: BLEDevice | null = null;
+  private pedalChar: BLECharacteristic | null = null;
+  private pedalPowerW: number | undefined = undefined;
+  private pedalCadenceRpm: number | undefined = undefined;
+  private pedalLastCrankRevs: number | null = null;
+  private pedalLastCrankEventTime: number | null = null;
+  private pedalLastCrankTimestampMs = 0;
 
   private serialPort: SerialPortLike | null = null;
   private serialWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
@@ -271,6 +281,8 @@ export class ErgometerManager {
       timestampMs: now,
       commandedWatts: this.commandedWatts,
       packetSeq: this.packetSeqCounter,
+      ...(this.pedalPowerW !== undefined ? { pedalPowerW: this.pedalPowerW } : {}),
+      ...(this.pedalCadenceRpm !== undefined ? { pedalCadenceRpm: this.pedalCadenceRpm } : {}),
     };
 
     this.callbacks.onReading({ ...this.latestReading });
@@ -1079,6 +1091,138 @@ export class ErgometerManager {
     }
     this.hrDevice = null;
     this.callbacks.onHrStatusChange('disconnected', '');
+  }
+
+  // =========================================================================
+  // 2B. SECONDARY BLE POWER METER (0x1818 / 0x2A63 — Live Dual-Recording Pedals)
+  // =========================================================================
+  public async connectDualPowerPedals(): Promise<void> {
+    if (!ErgometerManager.isWebBluetoothSupported()) {
+      this.log('INFO', 'BLE-PEDAL', 'Web Bluetooth unavailable in this browser.');
+      return;
+    }
+
+    await this.disconnectDualPowerPedals();
+    this.callbacks.onPedalStatusChange?.('connecting', 'Scanning Power Pedals…');
+
+    try {
+      const bt = (navigator as unknown as { bluetooth: WebBluetoothAPI }).bluetooth;
+      const device = await bt.requestDevice({
+        filters: [
+          { services: [CYCLING_POWER_SERVICE_UUID] },
+          { namePrefix: 'ASSIOMA' },
+          { namePrefix: 'Assioma' },
+          { namePrefix: 'Rally' },
+          { namePrefix: 'Vector' },
+          { namePrefix: 'POWRLINK' },
+          { namePrefix: 'Stages' },
+          { namePrefix: 'Quarq' },
+          { namePrefix: 'SRM' },
+          { namePrefix: '4iiii' },
+          { namePrefix: 'PowerTap' },
+        ],
+        optionalServices: [CYCLING_POWER_SERVICE_UUID],
+      });
+
+      this.pedalDevice = device;
+      const name = device.name || 'BLE Power Meter';
+
+      device.addEventListener('gattserverdisconnected', () => {
+        this.pedalChar = null;
+        this.pedalDevice = null;
+        this.pedalPowerW = undefined;
+        this.pedalCadenceRpm = undefined;
+        this.pedalLastCrankRevs = null;
+        this.pedalLastCrankEventTime = null;
+        this.callbacks.onPedalStatusChange?.('disconnected', '');
+        this.log('INFO', 'BLE-PEDAL', `Secondary power meter disconnected (${name})`);
+      });
+
+      const server = await device.gatt!.connect();
+      const service = await server.getPrimaryService(CYCLING_POWER_SERVICE_UUID);
+      const char = await service.getCharacteristic(CYCLING_POWER_MEASUREMENT_UUID);
+      char.addEventListener('characteristicvaluechanged', this.handleDualPedalData);
+      await char.startNotifications();
+      this.pedalChar = char;
+      this.pedalPowerW = 0;
+
+      this.callbacks.onPedalStatusChange?.('connected', name);
+      this.log('INFO', 'BLE-PEDAL', `Dual-recording active on Cycling Power (0x2A63): ${name}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Power pedal pairing cancelled.';
+      this.callbacks.onPedalStatusChange?.('disconnected', '');
+      this.log('INFO', 'BLE-PEDAL', `Power pedal pairing cancelled: ${msg}`);
+    }
+  }
+
+  private handleDualPedalData = (event: Event): void => {
+    const target = event.target as unknown as BLECharacteristic;
+    const data = target.value;
+    if (!data || data.byteLength < 4) return;
+
+    const flags = data.getUint16(0, true);
+    const powerW = Math.max(0, data.getInt16(2, true));
+    let offset = 4;
+
+    if ((flags & 0x0001) !== 0) offset += 1; // Pedal power balance
+    if ((flags & 0x0004) !== 0) offset += 2; // Accumulated torque
+    if ((flags & 0x0010) !== 0) offset += 6; // Wheel revolution data
+
+    if ((flags & 0x0020) !== 0 && offset + 4 <= data.byteLength) {
+      const crankRevs = data.getUint16(offset, true);
+      const crankTime = data.getUint16(offset + 2, true);
+      const now = performance.now();
+      if (this.pedalLastCrankRevs === null || this.pedalLastCrankEventTime === null) {
+        this.pedalLastCrankRevs = crankRevs;
+        this.pedalLastCrankEventTime = crankTime;
+        this.pedalLastCrankTimestampMs = now;
+      } else {
+        const dRevs = (crankRevs - this.pedalLastCrankRevs + 65536) % 65536;
+        const dTime = (crankTime - this.pedalLastCrankEventTime + 65536) % 65536;
+        if (dTime > 0) {
+          const rpm = (dRevs / (dTime / 1024)) * 60;
+          if (rpm <= 260) {
+            this.pedalCadenceRpm = Number(rpm.toFixed(1));
+          }
+          this.pedalLastCrankRevs = crankRevs;
+          this.pedalLastCrankEventTime = crankTime;
+          this.pedalLastCrankTimestampMs = now;
+        } else if (now - this.pedalLastCrankTimestampMs > 2200) {
+          this.pedalCadenceRpm = 0;
+        }
+      }
+    }
+
+    this.pedalPowerW = Number(powerW.toFixed(1));
+    // Emit reading with updated pedal channel without perturbing primary trainer power or packet sequence
+    this.latestReading = {
+      ...this.latestReading,
+      pedalPowerW: this.pedalPowerW,
+      ...(this.pedalCadenceRpm !== undefined ? { pedalCadenceRpm: this.pedalCadenceRpm } : {}),
+    };
+    this.callbacks.onReading({ ...this.latestReading });
+  };
+
+  public async disconnectDualPowerPedals(): Promise<void> {
+    if (this.pedalChar) {
+      try {
+        this.pedalChar.removeEventListener('characteristicvaluechanged', this.handleDualPedalData);
+        await this.pedalChar.stopNotifications();
+      } catch {
+        // Ignore
+      }
+      this.pedalChar = null;
+    }
+    if (this.pedalDevice?.gatt?.connected) {
+      this.pedalDevice.gatt.disconnect();
+    }
+    this.pedalDevice = null;
+    this.pedalPowerW = undefined;
+    this.pedalCadenceRpm = undefined;
+    this.pedalLastCrankRevs = null;
+    this.pedalLastCrankEventTime = null;
+    this.pedalLastCrankTimestampMs = 0;
+    this.callbacks.onPedalStatusChange?.('disconnected', '');
   }
 
   // =========================================================================
