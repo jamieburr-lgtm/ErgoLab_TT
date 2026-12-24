@@ -479,7 +479,7 @@ export const LabGuideModal: React.FC<LabGuideModalProps> = ({
                   condition, RPE scale (<strong>Borg 6&ndash;20</strong> or{' '}
                   <strong>CR10 0&ndash;10</strong>), HUD blinding, Bike Fit, and Torque/Pedal QC
                   into reports and CSV exports. On shared lab PCs, enable{' '}
-                  <strong>ID-Only Mode (No PII)</strong> on the Athlete Profile card to suppress
+                  <strong>ID-Only Mode (No Identifiers)</strong> on the Athlete Profile card to suppress
                   personal names, and click <strong>Auto-Save Folder</strong> to automatically write
                   CSV &amp; JSON files to a local research directory after every trial.
                 </li>

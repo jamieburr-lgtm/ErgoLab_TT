@@ -1363,7 +1363,7 @@ export default function App() {
     if (!hasIdentity || !hasWeight || !hasHeight) {
       const demoSub: SubjectProfile = {
         ...currentSub,
-        name: currentSub.name.trim() || 'Demo Rider',
+        name: idOnlyModeRef.current ? '' : currentSub.name.trim() || 'Demo Rider',
         subjectId: currentSub.subjectId.trim() || 'DEMO-01',
         weightKg: hasWeight ? currentSub.weightKg : 72,
         heightCm: hasHeight ? currentSub.heightCm : 178,
@@ -2349,6 +2349,7 @@ export default function App() {
     const { id: _id, updatedAtIso: _u, ...profile } = found;
     setSubject({
       ...profile,
+      name: idOnlyModeRef.current ? '' : profile.name,
       heightCm: profile.heightCm || 176,
       heightUnit: profile.heightUnit || 'cm',
     });
@@ -2388,7 +2389,7 @@ export default function App() {
 
     setSubject((prev) => ({
       ...prev,
-      name: pre.subject.name,
+      name: idOnlyModeRef.current ? '' : pre.subject.name,
       subjectId: pre.subject.subjectId,
       visitCondition:
         !prev.visitCondition || prev.visitCondition.toLowerCase() === 'pre'
@@ -3242,7 +3243,7 @@ export default function App() {
                         {subject.name || subject.subjectId || 'Participant'}
                         {subject.visitCondition ? ` [${subject.visitCondition}]` : ''} ·{' '}
                         {subject.weightKg.toFixed(1)} kg · {Math.round(subject.heightCm)} cm
-                        {idOnlyMode ? ' · ID-Only' : ''}
+                        {idOnlyMode ? ' · No Identifiers' : ''}
                       </>
                     )}
                   </div>
@@ -3393,7 +3394,7 @@ export default function App() {
                       className="rounded border-neutral-400 accent-[#9B1B2B]"
                     />
                     <span title="Hides Athlete Name so no personal identifiers are stored on shared lab PCs">
-                      ID-Only Mode (No PII)
+                      ID-Only Mode (No Identifiers)
                     </span>
                   </label>
                   {isLabFolderSyncSupported() && (

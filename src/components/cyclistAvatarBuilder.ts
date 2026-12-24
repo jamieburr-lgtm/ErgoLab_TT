@@ -28,18 +28,26 @@ export type AvatarSex = 'male' | 'female';
 export interface HumanAvatarRig {
   /** Container attached to riderBodyGroup at (0,0,0) */
   avatarGroup: THREE.Group;
-  /** Unified pelvis + torso + shoulders + neck SkinnedMesh (with female morph target [0]) */
+  /** Unified pelvis + torso + shoulders + neck SkinnedMesh (relative morph [0]=female, [1]=build/BMI) */
   trunkMesh: THREE.SkinnedMesh;
   pelvisBone: THREE.Bone;
   lumbarBone: THREE.Bone;
   thoraxBone: THREE.Bone;
   neckBone: THREE.Bone;
-  /** Head + sculpted hair + monocoque helmet + eyewear */
+  /** Head + sculpted hair + modern vented road helmet */
   headGroup: THREE.Group;
   headMesh: THREE.Mesh;
   headMat: THREE.MeshPhysicalMaterial | null;
   headMapMale?: THREE.CanvasTexture;
   headMapFemale?: THREE.CanvasTexture;
+  /** Glossy 3D eyes tucked into sculpted orbital sockets */
+  leftEye: THREE.Mesh | null;
+  rightEye: THREE.Mesh | null;
+  eyeMat: THREE.MeshPhysicalMaterial | null;
+  eyeMapMale?: THREE.CanvasTexture;
+  eyeMapFemale?: THREE.CanvasTexture;
+  /** Short athletic crew-cut hair cap visible beneath road helmet in male mode */
+  maleHairGroup: THREE.Group;
   /** Flowing aerodynamic cycling ponytail attached behind helmet retention cradle (female mode) */
   ponytailGroup: THREE.Group;
   baseHeadPos: THREE.Vector3;
@@ -53,10 +61,16 @@ export interface HumanAvatarRig {
   torsoDepth: number;
   shoulderHalfWidth: number;
   femaleMix: number;
+  buildMorph: number;
   currentSex: AvatarSex;
   hScale: number;
   torsoY: number;
   torsoZ: number;
+  upperArmLen: number;
+  forearmLen: number;
+  armGirth: number;
+  hoodOffsetY: number;
+  hoodOffsetZ: number;
   breathPhase: number;
   smoothTuck: number;
 }
@@ -75,6 +89,8 @@ export interface AvatarTextureBundle {
   armMap: THREE.CanvasTexture;
   headMap: THREE.CanvasTexture;
   headMapFemale: THREE.CanvasTexture;
+  eyeMapMale: THREE.CanvasTexture;
+  eyeMapFemale: THREE.CanvasTexture;
   hairMap: THREE.CanvasTexture;
   helmetMap: THREE.CanvasTexture;
   shoeMap: THREE.CanvasTexture;
@@ -87,15 +103,16 @@ const _tmpVecA = new THREE.Vector3();
 const _tmpVecB = new THREE.Vector3();
 const _tmpVecC = new THREE.Vector3();
 const _tmpVecD = new THREE.Vector3();
+const _tmpVecE = new THREE.Vector3();
 const _tmpQuat = new THREE.Quaternion();
 const _tmpQuatB = new THREE.Quaternion();
 const _tmpEuler = new THREE.Euler();
 
 const BASE_THIGH_LEN = 0.435;
 const BASE_SHIN_LEN = 0.425;
-const BASE_UPPER_ARM_LEN = 0.28;
-const BASE_FOREARM_LEN = 0.27;
-const BASE_HAND_LEN = 0.095;
+const BASE_UPPER_ARM_LEN = 0.312;
+const BASE_FOREARM_LEN = 0.268;
+const BASE_HAND_LEN = 0.092;
 
 function smoothstep(edge0: number, edge1: number, x: number): number {
   const t = Math.max(0, Math.min(1, (x - edge0) / Math.max(1e-5, edge1 - edge0)));
@@ -921,185 +938,464 @@ function createAnatomicalArmTexture(maxAniso: number): THREE.CanvasTexture {
 }
 
 /**
- * Refined 512x512 Human Head & Face Skin Texture (Broadcast Cam hero view below sunglasses):
- * Supports distinct Male & Female facial cues (brows, cheekbones, lips, jawline shading, and temple hairline).
+ * High-Resolution 1024x1024 Realistic Human Portrait Head & Face Skin Texture (Open Face under Vented Road Helmet):
+ * - Male mode: Square-jawed, high-cheekbone, determined athletic likeness (John Cena-inspired facial structure:
+ *   strong straight brow, expressive eyelid structure for piercing icy-blue eyes, sculpted nose & laugh lines,
+ *   defined mandibular jaw & subtle chin cleft, clean-shaven athletic complexion, cropped sandy-brown crew-cut temples).
+ * - Female mode: Refined athletic female facial contours, softly arched brows, realistic eyelid creases & lashes,
+ *   natural rosy cheekbones, fuller two-tone lips, and sleek pulled-back chestnut hairline sweeping to ponytail.
  */
 function createHeadSkinTexture(maxAniso: number, sex: AvatarSex = 'male'): THREE.CanvasTexture {
   const isFemale = sex === 'female';
-  const w = 512;
-  const h = 512;
+  const w = 1024;
+  const h = 1024;
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
   const ctx = canvas.getContext('2d')!;
 
+  // 1. Base warm lifelike athletic skin tone gradient (slightly warmer tan across cheeks/forehead, subtle neck shadow)
   const grad = ctx.createLinearGradient(0, 0, 0, h);
-  grad.addColorStop(0.0, isFemale ? '#DAA280' : '#D49A76');
-  grad.addColorStop(0.52, isFemale ? '#E1AA88' : '#DCA37F');
-  grad.addColorStop(0.76, isFemale ? '#D49A78' : '#CF9470');
-  grad.addColorStop(0.90, isFemale ? '#BF8564' : '#B97E5B');
-  grad.addColorStop(1.0, isFemale ? '#AC7455' : '#A66D4D');
+  grad.addColorStop(0.0, isFemale ? '#DFAA88' : '#DBA17B');
+  grad.addColorStop(0.42, isFemale ? '#E6B292' : '#E2A985');
+  grad.addColorStop(0.66, isFemale ? '#DDA584' : '#D99E7A');
+  grad.addColorStop(0.84, isFemale ? '#C78D6C' : '#C38865');
+  grad.addColorStop(1.0, isFemale ? '#B27A5A' : '#AC7252');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, w, h);
 
-  // Subtle organic skin micro-variation
-  for (let i = 0; i < 520; i++) {
-    const sx = (i * 83) % w;
-    const sy = (i * 131) % h;
-    const r = 3 + (i % 11);
-    const alpha = isFemale ? 0.032 : 0.042;
-    ctx.fillStyle = i % 2 === 0 ? `rgba(165, 96, 66, ${alpha})` : `rgba(255, 226, 200, ${alpha})`;
+  // Subtle organic dermal pores & microvascular warmth (eliminates plastic CG look)
+  for (let i = 0; i < 1600; i++) {
+    const sx = (i * 157 + (i % 7) * 23) % w;
+    const sy = (i * 251 + (i % 11) * 19) % h;
+    const r = 2.5 + (i % 12);
+    const alpha = isFemale ? 0.026 : 0.036;
+    ctx.fillStyle =
+      i % 3 === 0
+        ? `rgba(176, 98, 72, ${alpha})`
+        : i % 3 === 1
+          ? `rgba(255, 232, 210, ${alpha})`
+          : `rgba(136, 82, 58, ${alpha * 0.8})`;
     ctx.beginPath();
     ctx.arc(sx, sy, r, 0, Math.PI * 2);
     ctx.fill();
   }
 
-  const faceX = w * 0.75; // -Z anterior face center in Three.js SphereGeometry UV
+  const faceX = w * 0.75; // Exact -Z anterior face center in Three.js SphereGeometry UV
 
-  // Warm athletic cheek highlights & subtle malar flush (visible right below wraparound sunglasses!)
-  for (const s of [-1, 1]) {
-    const cx = faceX + s * (isFemale ? 38 : 40);
-    const cy = h * (isFemale ? 0.570 : 0.575);
-    const blush = ctx.createRadialGradient(cx, cy, 4, cx, cy, 34);
-    blush.addColorStop(0, isFemale ? 'rgba(216, 112, 102, 0.28)' : 'rgba(206, 114, 92, 0.24)');
-    blush.addColorStop(1, 'rgba(206, 114, 92, 0)');
-    ctx.fillStyle = blush;
-    ctx.fillRect(cx - 40, cy - 40, 80, 80);
+  // 2. Natural Facial Color-Temperature Zones (subsurface warmth across forehead, cheeks, nose; subtle cool jaw/chin undertone on male)
+  const foreheadHi = ctx.createRadialGradient(faceX, h * 0.372, 14, faceX, h * 0.372, 118);
+  foreheadHi.addColorStop(0, 'rgba(255, 236, 214, 0.22)');
+  foreheadHi.addColorStop(0.65, 'rgba(255, 228, 200, 0.08)');
+  foreheadHi.addColorStop(1, 'rgba(255, 236, 214, 0)');
+  ctx.fillStyle = foreheadHi;
+  ctx.fillRect(faceX - 125, h * 0.27, 250, 185);
 
-    // Subtle cheekbone highlight just below outer edge of visor
-    const hiX = faceX + s * 46;
-    const hiY = h * (isFemale ? 0.550 : 0.555);
-    const cheekHi = ctx.createRadialGradient(hiX, hiY, 2, hiX, hiY, 24);
-    cheekHi.addColorStop(0, isFemale ? 'rgba(255, 236, 218, 0.26)' : 'rgba(255, 232, 210, 0.22)');
-    cheekHi.addColorStop(1, 'rgba(255, 232, 210, 0)');
-    ctx.fillStyle = cheekHi;
-    ctx.fillRect(hiX - 28, hiY - 28, 56, 56);
-
-    // Subtle under-cheekbone hollow sculpting toward jaw
-    const holX = faceX + s * 48;
-    const holY = h * 0.655;
-    const hollow = ctx.createRadialGradient(holX, holY, 4, holX, holY, 28);
-    hollow.addColorStop(0, isFemale ? 'rgba(116, 66, 44, 0.11)' : 'rgba(116, 66, 44, 0.18)');
-    hollow.addColorStop(1, 'rgba(116, 66, 44, 0)');
-    ctx.fillStyle = hollow;
-    ctx.fillRect(holX - 32, holY - 32, 64, 64);
+  if (!isFemale) {
+    // Ultra-subtle natural clean-shaven mandibular undertone (gives authentic athletic male lower-face depth without drawn lines)
+    const beardTone = ctx.createRadialGradient(faceX, h * 0.695, 24, faceX, h * 0.695, 118);
+    beardTone.addColorStop(0, 'rgba(104, 88, 82, 0.085)');
+    beardTone.addColorStop(0.65, 'rgba(104, 88, 82, 0.045)');
+    beardTone.addColorStop(1, 'rgba(104, 88, 82, 0)');
+    ctx.fillStyle = beardTone;
+    ctx.fillRect(faceX - 125, h * 0.58, 250, 215);
   }
 
-  // Sculpted nose bridge highlight + subtle nose underside & nostril shadows
-  const noseHi = ctx.createRadialGradient(faceX, h * 0.565, 2, faceX, h * 0.565, 15);
-  noseHi.addColorStop(0, 'rgba(255, 235, 216, 0.26)');
-  noseHi.addColorStop(1, 'rgba(255, 235, 216, 0)');
-  ctx.fillStyle = noseHi;
-  ctx.fillRect(faceX - 20, h * 0.53, 40, 40);
-
-  const noseUnder = ctx.createRadialGradient(faceX, h * 0.602, 2, faceX, h * 0.602, 15);
-  noseUnder.addColorStop(0, isFemale ? 'rgba(98, 52, 36, 0.25)' : 'rgba(98, 52, 36, 0.34)');
-  noseUnder.addColorStop(1, 'rgba(98, 52, 36, 0)');
-  ctx.fillStyle = noseUnder;
-  ctx.fillRect(faceX - 20, h * 0.58, 40, 26);
-
-  // Subtle nostrils
-  ctx.fillStyle = isFemale ? 'rgba(78, 40, 28, 0.34)' : 'rgba(72, 36, 24, 0.42)';
-  ctx.beginPath();
-  ctx.ellipse(faceX - (isFemale ? 6.0 : 7.0), h * 0.598, isFemale ? 2.6 : 3.2, isFemale ? 1.7 : 2.0, 0.2, 0, Math.PI * 2);
-  ctx.ellipse(faceX + (isFemale ? 6.0 : 7.0), h * 0.598, isFemale ? 2.6 : 3.2, isFemale ? 1.7 : 2.0, -0.2, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Eyebrows: stronger straighter athletic brow for Male vs refined softly arched brow for Female
-  ctx.strokeStyle = isFemale ? 'rgba(54, 34, 24, 0.66)' : 'rgba(46, 32, 24, 0.74)';
-  ctx.lineWidth = isFemale ? 3.6 : 5.2;
-  ctx.lineCap = 'round';
+  // 3. Soft Recessed Orbital Eye Sockets, Natural Eyelids & Delicate Lash Lines (aligned pixel-for-pixel with deeply seated 3D eyes)
+  const eyeY = h * 0.482;
+  const eyeOffsetX = isFemale ? 56 : 58;
   for (const s of [-1, 1]) {
+    const ex = faceX + s * eyeOffsetX;
+
+    // Soft feathered orbital ambient occlusion (no harsh dark raccoon blobs)
+    const socketAO = ctx.createRadialGradient(ex, eyeY - 3, 6, ex, eyeY, 42);
+    socketAO.addColorStop(0, isFemale ? 'rgba(128, 76, 56, 0.18)' : 'rgba(116, 68, 48, 0.24)');
+    socketAO.addColorStop(0.60, 'rgba(128, 76, 56, 0.07)');
+    socketAO.addColorStop(1, 'rgba(128, 76, 56, 0)');
+    ctx.fillStyle = socketAO;
+    ctx.fillRect(ex - 46, eyeY - 46, 92, 92);
+
+    // Subtle shadowed recessed lid bed directly behind the seated 3D eye dome
+    const lidBed = ctx.createRadialGradient(ex, eyeY, 6, ex, eyeY, 22);
+    lidBed.addColorStop(0, 'rgba(72, 42, 32, 0.42)');
+    lidBed.addColorStop(0.75, 'rgba(92, 54, 40, 0.22)');
+    lidBed.addColorStop(1, 'rgba(92, 54, 40, 0)');
+    ctx.fillStyle = lidBed;
+    ctx.fillRect(ex - 26, eyeY - 18, 52, 36);
+
+    // Soft natural upper eyelid crease fold
+    ctx.strokeStyle = isFemale ? 'rgba(124, 72, 54, 0.34)' : 'rgba(108, 62, 44, 0.38)';
+    ctx.lineWidth = isFemale ? 2.2 : 2.6;
+    ctx.lineCap = 'round';
     ctx.beginPath();
-    ctx.moveTo(faceX + s * 13, h * (isFemale ? 0.434 : 0.435));
+    ctx.moveTo(ex - s * 22, eyeY - 5);
+    ctx.quadraticCurveTo(ex, eyeY - (isFemale ? 21 : 19), ex + s * 23, eyeY - 6);
+    ctx.stroke();
+
+    // Fine natural upper lash rim framing the seated eye dome cleanly
+    ctx.strokeStyle = isFemale ? 'rgba(34, 22, 16, 0.72)' : 'rgba(48, 32, 24, 0.64)';
+    ctx.lineWidth = isFemale ? 3.2 : 2.6;
+    ctx.beginPath();
+    ctx.moveTo(ex - s * 20, eyeY + 1);
+    ctx.quadraticCurveTo(ex, eyeY - (isFemale ? 14 : 13), ex + s * 21, eyeY - 1);
+    ctx.stroke();
+
+    // Delicate lower lid rim
+    ctx.strokeStyle = isFemale ? 'rgba(150, 92, 74, 0.28)' : 'rgba(136, 82, 62, 0.30)';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(ex - s * 17, eyeY + 4);
+    ctx.quadraticCurveTo(ex, eyeY + (isFemale ? 14 : 13), ex + s * 19, eyeY + 3);
+    ctx.stroke();
+
+    // Subtle inner tear duct
+    ctx.fillStyle = 'rgba(206, 134, 122, 0.50)';
+    ctx.beginPath();
+    ctx.arc(ex - s * 19, eyeY + 1, 2.6, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 4. Soft Layered Natural Eyebrows (feathered hair-stroke clusters tapering naturally at both ends, zero marker stripe)
+  for (const s of [-1, 1]) {
+    ctx.save();
+    // Soft translucent underlying brow shadow
+    ctx.strokeStyle = isFemale ? 'rgba(68, 44, 30, 0.32)' : 'rgba(98, 74, 52, 0.38)';
+    ctx.lineWidth = isFemale ? 5.5 : 8.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(faceX + s * 21, h * (isFemale ? 0.436 : 0.437));
     ctx.quadraticCurveTo(
-      faceX + s * 34,
-      h * (isFemale ? 0.408 : 0.420),
       faceX + s * 52,
-      h * (isFemale ? 0.432 : 0.438)
+      h * (isFemale ? 0.416 : 0.427),
+      faceX + s * 83,
+      h * (isFemale ? 0.434 : 0.436)
     );
     ctx.stroke();
+
+    // Layered fine individual brow hair strokes for organic realism
+    for (let k = 0; k < 34; k++) {
+      const f = k / 33;
+      const taper = Math.sin(Math.pow(f, 0.85) * Math.PI);
+      const bx = faceX + s * (20 + f * 64);
+      const by = h * (isFemale ? 0.436 - Math.sin(f * Math.PI) * 0.015 : 0.437 - Math.sin(f * Math.PI) * 0.009);
+      const strokeHalfH = (isFemale ? 3.2 : 4.8) * (0.45 + 0.55 * taper);
+      ctx.strokeStyle = isFemale
+        ? `rgba(54, 34, 22, ${0.35 + 0.35 * taper})`
+        : `rgba(82, 60, 42, ${0.36 + 0.36 * taper})`;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(bx, by + strokeHalfH);
+      ctx.lineTo(bx + s * (3.5 + f * 3.0), by - strokeHalfH);
+      ctx.stroke();
+    }
+    ctx.restore();
   }
 
-  // Natural sculpted two-tone lips
-  ctx.fillStyle = isFemale ? 'rgba(176, 78, 82, 0.68)' : 'rgba(154, 80, 70, 0.55)';
+  // 5. Soft Warm Cheekbone Flush & Sunlit Malar Highlights (let 3D PBR normals sculpt the hollows — zero painted blotches!)
+  for (const s of [-1, 1]) {
+    const cx = faceX + s * (isFemale ? 72 : 78);
+    const cy = h * (isFemale ? 0.558 : 0.562);
+    const blush = ctx.createRadialGradient(cx, cy, 10, cx, cy, 68);
+    blush.addColorStop(0, isFemale ? 'rgba(216, 118, 110, 0.22)' : 'rgba(202, 118, 96, 0.16)');
+    blush.addColorStop(1, 'rgba(202, 118, 96, 0)');
+    ctx.fillStyle = blush;
+    ctx.fillRect(cx - 74, cy - 74, 148, 148);
+
+    const hiX = faceX + s * (isFemale ? 74 : 80);
+    const hiY = h * (isFemale ? 0.532 : 0.538);
+    const cheekHi = ctx.createRadialGradient(hiX, hiY, 4, hiX, hiY, 46);
+    cheekHi.addColorStop(0, isFemale ? 'rgba(255, 238, 220, 0.24)' : 'rgba(255, 236, 214, 0.20)');
+    cheekHi.addColorStop(1, 'rgba(255, 236, 214, 0)');
+    ctx.fillStyle = cheekHi;
+    ctx.fillRect(hiX - 50, hiY - 50, 100, 100);
+
+    // Very soft, natural nasolabial transition (feathered glow instead of drawn dark line)
+    const nasoX = faceX + s * 42;
+    const nasoY = h * 0.625;
+    const nasoSoft = ctx.createRadialGradient(nasoX, nasoY, 2, nasoX, nasoY, 26);
+    nasoSoft.addColorStop(0, isFemale ? 'rgba(138, 82, 60, 0.07)' : 'rgba(128, 74, 52, 0.11)');
+    nasoSoft.addColorStop(1, 'rgba(128, 74, 52, 0)');
+    ctx.fillStyle = nasoSoft;
+    ctx.fillRect(nasoX - 30, nasoY - 30, 60, 60);
+  }
+
+  // 6. Sculpted Nose Bridge Highlight, Soft Alar Shading & Subtle Nostrils
+  const noseBridgeGrad = ctx.createLinearGradient(faceX - 18, 0, faceX + 18, 0);
+  noseBridgeGrad.addColorStop(0, 'rgba(124, 70, 48, 0.12)');
+  noseBridgeGrad.addColorStop(0.5, 'rgba(255, 238, 220, 0.24)');
+  noseBridgeGrad.addColorStop(1, 'rgba(124, 70, 48, 0.12)');
+  ctx.fillStyle = noseBridgeGrad;
+  ctx.fillRect(faceX - 18, h * 0.468, 36, h * 0.108);
+
+  const noseTipHi = ctx.createRadialGradient(faceX, h * 0.566, 3, faceX, h * 0.566, 24);
+  noseTipHi.addColorStop(0, 'rgba(255, 240, 224, 0.26)');
+  noseTipHi.addColorStop(1, 'rgba(255, 240, 224, 0)');
+  ctx.fillStyle = noseTipHi;
+  ctx.fillRect(faceX - 28, h * 0.54, 56, 56);
+
+  const noseUnder = ctx.createRadialGradient(faceX, h * 0.596, 4, faceX, h * 0.596, 28);
+  noseUnder.addColorStop(0, isFemale ? 'rgba(108, 60, 42, 0.20)' : 'rgba(100, 56, 38, 0.26)');
+  noseUnder.addColorStop(1, 'rgba(108, 60, 42, 0)');
+  ctx.fillStyle = noseUnder;
+  ctx.fillRect(faceX - 32, h * 0.576, 64, 40);
+
+  // Soft natural nostrils (aligned cleanly with 3D nasal base at h * 0.590)
+  ctx.fillStyle = isFemale ? 'rgba(78, 40, 28, 0.42)' : 'rgba(72, 36, 26, 0.48)';
   ctx.beginPath();
-  ctx.ellipse(faceX, h * 0.655, isFemale ? 19.5 : 20, isFemale ? 4.8 : 4.2, 0, 0, Math.PI * 2);
+  ctx.ellipse(faceX - (isFemale ? 10.5 : 12.8), h * 0.590, isFemale ? 4.8 : 5.8, isFemale ? 3.2 : 3.8, 0.22, 0, Math.PI * 2);
+  ctx.ellipse(faceX + (isFemale ? 10.5 : 12.8), h * 0.590, isFemale ? 4.8 : 5.8, isFemale ? 3.2 : 3.8, -0.22, 0, Math.PI * 2);
   ctx.fill();
-  ctx.fillStyle = isFemale ? 'rgba(206, 108, 110, 0.62)' : 'rgba(186, 108, 94, 0.48)';
+
+  // Gentle philtrum dip between nose and upper lip
+  const philGrad = ctx.createLinearGradient(faceX - 9, 0, faceX + 9, 0);
+  philGrad.addColorStop(0, 'rgba(255, 234, 214, 0.10)');
+  philGrad.addColorStop(0.5, 'rgba(122, 68, 48, 0.12)');
+  philGrad.addColorStop(1, 'rgba(255, 234, 214, 0.10)');
+  ctx.fillStyle = philGrad;
+  ctx.fillRect(faceX - 9, h * 0.606, 18, h * 0.034);
+
+  // 7. Soft Natural Two-Tone Lips, Subtle Mouth Crease & Clean Oval Chin Highlight
+  const lipY = h * 0.654;
+  const lipHalfW = isFemale ? 34 : 38;
+  // Soft feathered vermilion aura so lips blend organically into surrounding skin
+  const lipAura = ctx.createRadialGradient(faceX, lipY + 2, 10, faceX, lipY + 2, lipHalfW + 10);
+  lipAura.addColorStop(0, isFemale ? 'rgba(192, 96, 98, 0.34)' : 'rgba(176, 100, 88, 0.26)');
+  lipAura.addColorStop(1, 'rgba(176, 100, 88, 0)');
+  ctx.fillStyle = lipAura;
+  ctx.fillRect(faceX - lipHalfW - 14, lipY - 22, (lipHalfW + 14) * 2, 48);
+
+  ctx.fillStyle = isFemale ? 'rgba(182, 88, 92, 0.56)' : 'rgba(166, 94, 84, 0.44)';
   ctx.beginPath();
-  ctx.ellipse(faceX, h * 0.668, isFemale ? 17.5 : 17, isFemale ? 5.2 : 4.5, 0, 0, Math.PI * 2);
+  ctx.moveTo(faceX - lipHalfW, lipY);
+  ctx.quadraticCurveTo(faceX - lipHalfW * 0.35, lipY - (isFemale ? 11 : 8.5), faceX, lipY - (isFemale ? 5.5 : 4.5));
+  ctx.quadraticCurveTo(faceX + lipHalfW * 0.35, lipY - (isFemale ? 11 : 8.5), faceX + lipHalfW, lipY);
+  ctx.quadraticCurveTo(faceX, lipY + 3.5, faceX - lipHalfW, lipY);
   ctx.fill();
-  ctx.strokeStyle = isFemale ? 'rgba(116, 44, 48, 0.48)' : 'rgba(94, 42, 36, 0.48)';
-  ctx.lineWidth = 1.6;
+
+  ctx.fillStyle = isFemale ? 'rgba(206, 116, 118, 0.52)' : 'rgba(188, 114, 100, 0.40)';
   ctx.beginPath();
-  ctx.moveTo(faceX - 19, h * 0.662);
-  ctx.quadraticCurveTo(faceX, h * 0.666, faceX + 19, h * 0.662);
+  ctx.ellipse(faceX, lipY + 7, lipHalfW * 0.82, isFemale ? 10 : 8.2, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Soft sunlit sheen on lower lip
+  const lipHi = ctx.createRadialGradient(faceX, lipY + 8, 2, faceX, lipY + 8, 20);
+  lipHi.addColorStop(0, 'rgba(255, 236, 228, 0.24)');
+  lipHi.addColorStop(1, 'rgba(255, 236, 228, 0)');
+  ctx.fillStyle = lipHi;
+  ctx.fillRect(faceX - 24, lipY, 48, 24);
+
+  // Refined natural mouth crease
+  ctx.strokeStyle = isFemale ? 'rgba(116, 52, 54, 0.50)' : 'rgba(102, 50, 42, 0.50)';
+  ctx.lineWidth = 2.2;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(faceX - lipHalfW, lipY + 1);
+  ctx.quadraticCurveTo(faceX, lipY + (isFemale ? 4.0 : 2.2), faceX + lipHalfW, lipY + 1);
   ctx.stroke();
 
-  // Subtle chin shadow beneath lower lip
-  const chinShadow = ctx.createRadialGradient(faceX, h * 0.692, 2, faceX, h * 0.692, 18);
-  chinShadow.addColorStop(0, isFemale ? 'rgba(98, 54, 38, 0.16)' : 'rgba(98, 54, 38, 0.24)');
-  chinShadow.addColorStop(1, 'rgba(98, 54, 38, 0)');
+  // Soft labiomental shadow below lower lip + clean oval chin highlight
+  const chinShadow = ctx.createRadialGradient(faceX, h * 0.692, 4, faceX, h * 0.692, 32);
+  chinShadow.addColorStop(0, isFemale ? 'rgba(108, 62, 44, 0.14)' : 'rgba(102, 56, 38, 0.18)');
+  chinShadow.addColorStop(1, 'rgba(108, 62, 44, 0)');
   ctx.fillStyle = chinShadow;
-  ctx.fillRect(faceX - 22, h * 0.67, 44, 30);
+  ctx.fillRect(faceX - 36, h * 0.672, 72, 42);
 
-  // Subtle ear inner-concha shadow at left (u ~ 0.0 / 1.0) & right (u ~ 0.50)
-  for (const earU of [0.02, 0.50, 0.98]) {
-    const ex = earU * w;
-    const ey = h * 0.545;
-    const earAO = ctx.createRadialGradient(ex, ey, 2, ex, ey, 18);
-    earAO.addColorStop(0, 'rgba(104, 58, 38, 0.26)');
-    earAO.addColorStop(1, 'rgba(104, 58, 38, 0)');
-    ctx.fillStyle = earAO;
-    ctx.fillRect(ex - 20, ey - 20, 40, 40);
+  const chinHi = ctx.createRadialGradient(faceX, h * 0.748, 6, faceX, h * 0.748, 42);
+  chinHi.addColorStop(0, 'rgba(255, 236, 218, 0.22)');
+  chinHi.addColorStop(1, 'rgba(255, 236, 218, 0)');
+  ctx.fillStyle = chinHi;
+  ctx.fillRect(faceX - 48, h * 0.715, 96, 68);
+
+  if (!isFemale) {
+    // Subtle soft central chin dimple
+    const cleftGrad = ctx.createLinearGradient(faceX - 6, 0, faceX + 6, 0);
+    cleftGrad.addColorStop(0, 'rgba(106, 60, 42, 0)');
+    cleftGrad.addColorStop(0.5, 'rgba(106, 60, 42, 0.15)');
+    cleftGrad.addColorStop(1, 'rgba(106, 60, 42, 0)');
+    ctx.fillStyle = cleftGrad;
+    ctx.fillRect(faceX - 6, h * 0.742, 12, h * 0.030);
   }
 
-  // Hair cap over crown & occiput: rich warm chestnut-brunette pulled back for Female vs short dark-brown + sideburns for Male
-  const hairBase = isFemale ? '#3B2318' : '#291E17';
-  const hairRgb = isFemale ? '58, 34, 22' : '36, 26, 20';
-  ctx.fillStyle = hairBase;
-  ctx.fillRect(0, 0, w, h * 0.30);
+  // 8. Soft Outer Ear Concha Shading aligned with sculpted 3D ears (y = -0.007 -> h * 0.520)
+  for (const earU of [0.012, 0.50, 0.988]) {
+    const ex = earU * w;
+    const ey = h * 0.520;
+    const earAO = ctx.createRadialGradient(ex, ey, 4, ex, ey, 30);
+    earAO.addColorStop(0, 'rgba(104, 58, 40, 0.26)');
+    earAO.addColorStop(0.65, 'rgba(122, 72, 48, 0.10)');
+    earAO.addColorStop(1, 'rgba(110, 62, 42, 0)');
+    ctx.fillStyle = earAO;
+    ctx.fillRect(ex - 34, ey - 34, 68, 68);
+  }
 
+  // 9. Hairline, Temples & Nape (Cropped Sandy-Brown Athletic Crew-Cut for Male vs Pulled-Back Chestnut for Female)
+  const hairBase = isFemale ? '#3D2418' : '#6A513B';
+  const hairRgb = isFemale ? '60, 36, 24' : '96, 73, 53';
+  ctx.fillStyle = hairBase;
+  ctx.fillRect(0, 0, w, h * 0.278);
+
+  // Subtle short-hair grain / crew-cut fade across crown & nape
+  for (let i = 0; i < 900; i++) {
+    const hx = (i * 113) % w;
+    const hy = (i * 47) % Math.floor(h * 0.30);
+    ctx.fillStyle = i % 2 === 0 ? 'rgba(255, 228, 198, 0.08)' : 'rgba(32, 22, 14, 0.13)';
+    ctx.fillRect(hx, hy, 2, 6);
+  }
+
+  // Clean feathered athletic frontal hairline contour above forehead
+  const hairlineGrad = ctx.createLinearGradient(0, h * 0.262, 0, h * 0.320);
+  hairlineGrad.addColorStop(0, `rgba(${hairRgb}, 0.94)`);
+  hairlineGrad.addColorStop(0.55, `rgba(${hairRgb}, 0.48)`);
+  hairlineGrad.addColorStop(1, `rgba(${hairRgb}, 0)`);
+  ctx.fillStyle = hairlineGrad;
+  ctx.fillRect(w * 0.58, h * 0.262, w * 0.34, h * 0.058);
+
+  // Occiput / nape hair coverage
   const hairGrad = ctx.createRadialGradient(
     w * 0.25,
-    h * (isFemale ? 0.44 : 0.42),
-    36,
+    h * (isFemale ? 0.44 : 0.40),
+    72,
     w * 0.25,
-    h * (isFemale ? 0.50 : 0.48),
-    isFemale ? 185 : 165
+    h * (isFemale ? 0.50 : 0.46),
+    isFemale ? 360 : 300
   );
   hairGrad.addColorStop(0, `rgba(${hairRgb}, 0.98)`);
-  hairGrad.addColorStop(0.76, `rgba(${hairRgb}, 0.88)`);
+  hairGrad.addColorStop(0.74, `rgba(${hairRgb}, 0.84)`);
   hairGrad.addColorStop(1, `rgba(${hairRgb}, 0)`);
   ctx.fillStyle = hairGrad;
-  ctx.fillRect(0, h * 0.24, w * 0.58, h * (isFemale ? 0.50 : 0.46));
+  ctx.fillRect(0, h * 0.24, w * 0.56, h * (isFemale ? 0.48 : 0.42));
 
   if (isFemale) {
-    // Sleek pulled-back temple hair sweeping neatly above & behind ears toward rear ponytail
+    // Sleek pulled-back temple hair sweeping cleanly above & behind ears toward rear ponytail
     for (const s of [-1, 1]) {
       const startU = s === 1 ? 0.57 : 0.93;
-      const endU = s === 1 ? 0.44 : 0.04;
-      ctx.strokeStyle = 'rgba(66, 39, 25, 0.85)';
-      ctx.lineWidth = 10;
+      const endU = s === 1 ? 0.45 : 0.05;
+      ctx.strokeStyle = 'rgba(66, 39, 25, 0.84)';
+      ctx.lineWidth = 20;
       ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.moveTo(startU * w, h * 0.35);
-      ctx.quadraticCurveTo((startU - s * 0.05) * w, h * 0.43, endU * w, h * 0.48);
+      ctx.moveTo(startU * w, h * 0.335);
+      ctx.quadraticCurveTo((startU - s * 0.05) * w, h * 0.415, endU * w, h * 0.465);
       ctx.stroke();
     }
   } else {
-    // Clean tapered male sideburns at temples
-    for (const sbU of [0.555, 0.945]) {
+    // Seamless close-cropped athletic crew-cut temple taper & sideburn fade (replaces blocky 3D boxes!)
+    for (const sbU of [0.545, 0.955]) {
       const sx = sbU * w;
-      const sbGrad = ctx.createLinearGradient(0, h * 0.34, 0, h * 0.56);
-      sbGrad.addColorStop(0, 'rgba(40, 29, 22, 0.86)');
-      sbGrad.addColorStop(0.7, 'rgba(40, 29, 22, 0.55)');
-      sbGrad.addColorStop(1, 'rgba(40, 29, 22, 0)');
+      const sbGrad = ctx.createLinearGradient(0, h * 0.31, 0, h * 0.515);
+      sbGrad.addColorStop(0, 'rgba(98, 74, 54, 0.74)');
+      sbGrad.addColorStop(0.62, 'rgba(98, 74, 54, 0.38)');
+      sbGrad.addColorStop(1, 'rgba(98, 74, 54, 0)');
       ctx.fillStyle = sbGrad;
-      ctx.fillRect(sx - 10, h * 0.34, 20, h * 0.22);
+      ctx.fillRect(sx - 16, h * 0.31, 32, h * 0.205);
     }
   }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.anisotropy = maxAniso;
+  return tex;
+}
+
+/**
+ * High-Detail 256x256 Procedural Human Eyeball & Striated Iris Texture (Male icy-blue / Female warm hazel)
+ * Aspect-ratio compensated (2.0 equirectangular * 1.42 eye mesh ratio = 2.84 vertical stretch) so the
+ * rendered iris, pupil, and specular catchlight appear 100% circular on the deeply seated 3D eye dome!
+ */
+function createEyeIrisTexture(maxAniso: number, sex: AvatarSex): THREE.CanvasTexture {
+  const isFemale = sex === 'female';
+  const w = 256;
+  const h = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+
+  // Natural warm off-white sclera (never stark neon #FFFFFF)
+  ctx.fillStyle = '#ECE7E1';
+  ctx.fillRect(0, 0, w, h);
+
+  const cx = w * 0.75; // -Z anterior pole
+  const cy = h * 0.50;
+
+  // Compensate equirectangular 2:1 + eye mesh (1.05 : 0.74) aspect ratio so iris & pupil render perfectly circular!
+  const aspectY = 2.84;
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.scale(1, aspectY);
+
+  // Subtle sclera peripheral shading
+  const scleraShade = ctx.createRadialGradient(0, 0, 12, 0, 0, 34);
+  scleraShade.addColorStop(0, 'rgba(255, 252, 248, 0.0)');
+  scleraShade.addColorStop(0.72, 'rgba(208, 182, 174, 0.28)');
+  scleraShade.addColorStop(1, 'rgba(176, 138, 128, 0.48)');
+  ctx.fillStyle = scleraShade;
+  ctx.beginPath();
+  ctx.arc(0, 0, 38, 0, Math.PI * 2);
+  ctx.fill();
+
+  const irisR = 13.5;
+  // Soft dark outer limbal ring
+  ctx.fillStyle = isFemale ? '#2B1C14' : '#1E3446';
+  ctx.beginPath();
+  ctx.arc(0, 0, irisR + 1.3, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Radial iris base (icy steel-blue for male / warm golden hazel-brown for female)
+  const irisGrad = ctx.createRadialGradient(0, 0, 3, 0, 0, irisR);
+  if (isFemale) {
+    irisGrad.addColorStop(0.0, '#784E28');
+    irisGrad.addColorStop(0.55, '#624124');
+    irisGrad.addColorStop(1.0, '#362314');
+  } else {
+    irisGrad.addColorStop(0.0, '#88C4DC');
+    irisGrad.addColorStop(0.55, '#5496B8');
+    irisGrad.addColorStop(1.0, '#284C68');
+  }
+  ctx.fillStyle = irisGrad;
+  ctx.beginPath();
+  ctx.arc(0, 0, irisR, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Fine radial iris stromal fibers
+  for (let i = 0; i < 32; i++) {
+    const a = (i / 32) * Math.PI * 2;
+    ctx.strokeStyle = isFemale
+      ? i % 2 === 0
+        ? 'rgba(176, 128, 68, 0.44)'
+        : 'rgba(42, 26, 14, 0.34)'
+      : i % 2 === 0
+        ? 'rgba(186, 230, 248, 0.46)'
+        : 'rgba(30, 62, 88, 0.34)';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(a) * 4.5, Math.sin(a) * 4.5);
+    ctx.lineTo(Math.cos(a) * (irisR - 0.6), Math.sin(a) * (irisR - 0.6));
+    ctx.stroke();
+  }
+
+  // Deep crisp circular pupil
+  ctx.fillStyle = '#090B0E';
+  ctx.beginPath();
+  ctx.arc(0, 0, 5.2, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Subtle sunlit cornea catchlight
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.86)';
+  ctx.beginPath();
+  ctx.arc(-3.0, -3.0, 2.0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+
+  // Soft natural upper-eyelid cast shadow across the upper rim of the eyeball for realistic depth
+  const upperLidShadow = ctx.createLinearGradient(0, cy - 52, 0, cy - 8);
+  upperLidShadow.addColorStop(0, 'rgba(36, 24, 20, 0.52)');
+  upperLidShadow.addColorStop(0.65, 'rgba(36, 24, 20, 0.16)');
+  upperLidShadow.addColorStop(1, 'rgba(36, 24, 20, 0)');
+  ctx.fillStyle = upperLidShadow;
+  ctx.fillRect(0, cy - 56, w, 52);
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -1120,7 +1416,6 @@ function createHairStrandTexture(maxAniso: number): THREE.CanvasTexture {
   canvas.height = h;
   const ctx = canvas.getContext('2d')!;
 
-  // Rich chestnut-brunette root-to-tip gradient
   const baseGrad = ctx.createLinearGradient(0, 0, 0, h);
   baseGrad.addColorStop(0.0, '#2B1910');
   baseGrad.addColorStop(0.28, '#46291A');
@@ -1129,7 +1424,6 @@ function createHairStrandTexture(maxAniso: number): THREE.CanvasTexture {
   ctx.fillStyle = baseGrad;
   ctx.fillRect(0, 0, w, h);
 
-  // Fine longitudinal hair fiber striations along V (root -> tip)
   for (let i = 0; i < 360; i++) {
     const x = (i / 360) * w + ((i * 37) % 5) - 2;
     const isLight = i % 3 === 0;
@@ -1147,7 +1441,6 @@ function createHairStrandTexture(maxAniso: number): THREE.CanvasTexture {
     ctx.stroke();
   }
 
-  // Soft natural anisotropic sunlit hair sheen band across mid-ponytail curve
   const sheenGrad = ctx.createLinearGradient(0, h * 0.16, 0, h * 0.48);
   sheenGrad.addColorStop(0.0, 'rgba(255, 214, 178, 0)');
   sheenGrad.addColorStop(0.45, 'rgba(255, 214, 178, 0.16)');
@@ -1163,9 +1456,9 @@ function createHairStrandTexture(maxAniso: number): THREE.CanvasTexture {
 }
 
 /**
- * Modern WorldTour Pro Aero-TT Helmet Livery Texture (1024x512):
- * Satin pearl-white polycarbonate upper shell + matte raw-carbon lower aero skirt & Kamm-tail diffuser +
- * razor-sharp architectural Guelph crimson & gold speed-chamfer lines tracing the sculpted crown shoulders.
+ * Modern Vented WorldTour Pro Road Helmet Livery Texture (1024x512):
+ * Satin pearl-white polycarbonate in-mold shell + matte graphite EPS lower rim +
+ * sculpted dark-recessed cooling vents + crisp Guelph crimson & gold speed accents.
  */
 function createHelmetLiveryTexture(maxAniso: number): THREE.CanvasTexture {
   const w = 1024;
@@ -1176,144 +1469,82 @@ function createHelmetLiveryTexture(maxAniso: number): THREE.CanvasTexture {
   const ctx = canvas.getContext('2d')!;
   const yAtV = (v: number) => (1 - v) * h;
 
-  // Satin pearl-white polycarbonate monocoque base with subtle aerodynamic tonal depth
+  // Satin pearl-white polycarbonate shell base
   const baseGrad = ctx.createLinearGradient(0, 0, 0, h);
-  baseGrad.addColorStop(0.0, '#E7EDF5');
-  baseGrad.addColorStop(0.45, '#F9FBFE');
+  baseGrad.addColorStop(0.0, '#E8EEF5');
+  baseGrad.addColorStop(0.45, '#FAFBFD');
   baseGrad.addColorStop(0.85, '#F2F6FB');
-  baseGrad.addColorStop(1.0, '#DDE5F0');
+  baseGrad.addColorStop(1.0, '#DEE6F0');
   ctx.fillStyle = baseGrad;
   ctx.fillRect(0, 0, w, h);
 
-  // Subtle sculpted crown channel ambient occlusion (reinforces 3D Venturi center & lateral aero flutes)
-  const centerChannel = ctx.createLinearGradient(w * 0.44, 0, w * 0.56, 0);
-  centerChannel.addColorStop(0.0, 'rgba(15, 23, 42, 0)');
-  centerChannel.addColorStop(0.5, 'rgba(15, 23, 42, 0.08)');
-  centerChannel.addColorStop(1.0, 'rgba(15, 23, 42, 0)');
-  ctx.fillStyle = centerChannel;
-  ctx.fillRect(w * 0.44, yAtV(0.92), w * 0.12, yAtV(0.08) - yAtV(0.92));
+  // Matte graphite lower in-mold rim & rear exhaust edge
+  ctx.fillStyle = '#181C26';
+  ctx.fillRect(0, 0, w * 0.135, h);
+  ctx.fillRect(w * 0.865, 0, w * 0.135, h);
+  ctx.fillRect(0, yAtV(0.06), w, h - yAtV(0.06));
+  ctx.fillRect(0, 0, w, yAtV(0.89));
 
-  // Matte obsidian / raw-carbon lower fairing skirt wrapping sculpted ear fairings & front brow lip
-  const drawCarbonArea = (x: number, y: number, rw: number, rh: number) => {
+  // Sculpted front brow intake vents & longitudinal road-helmet cooling vents (matte dark EPS interior)
+  const drawVent = (uCenter: number, vStart: number, vEnd: number, halfW: number) => {
+    const x = uCenter * w;
+    const y0 = yAtV(vEnd);
+    const y1 = yAtV(vStart);
+    const vw = halfW * w * 2;
+    const vh = Math.max(8, y1 - y0);
     ctx.save();
-    ctx.fillStyle = '#131720';
-    ctx.fillRect(x, y, rw, rh);
+    ctx.fillStyle = '#11151E';
     ctx.beginPath();
-    ctx.rect(x, y, rw, rh);
-    ctx.clip();
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.055)';
-    ctx.lineWidth = 2;
-    for (let d = -rh; d < rw + rh; d += 8) {
-      ctx.beginPath();
-      ctx.moveTo(x + d, y);
-      ctx.lineTo(x + d + rh * 0.55, y + rh);
-      ctx.stroke();
-    }
+    ctx.roundRect(x - vw * 0.5, y0, vw, vh, Math.min(vw, vh) * 0.42);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(203, 213, 225, 0.55)';
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
     ctx.restore();
   };
 
-  // Lower left/right ear-fairing raw-carbon skirt + front magnetic visor dock rim + rear Kamm-tail cavity
-  drawCarbonArea(0, 0, w * 0.165, h);
-  drawCarbonArea(w * 0.835, 0, w * 0.165, h);
-  drawCarbonArea(0, yAtV(0.052), w, h - yAtV(0.052));
-  drawCarbonArea(0, 0, w, yAtV(0.915));
+  // Front brow intake ports (center + twin angled side ports)
+  drawVent(0.50, 0.085, 0.24, 0.042);
+  drawVent(0.365, 0.11, 0.27, 0.032);
+  drawVent(0.635, 0.11, 0.27, 0.032);
 
-  // Sleek tapered dark-graphite crown spine aero intake channel (NACA brow -> rear Kammback)
-  ctx.fillStyle = '#141923';
-  ctx.beginPath();
-  ctx.moveTo(w * 0.458, yAtV(0.04));
-  ctx.lineTo(w * 0.542, yAtV(0.04));
-  ctx.lineTo(w * 0.520, yAtV(0.28));
-  ctx.lineTo(w * 0.514, yAtV(0.92));
-  ctx.lineTo(w * 0.486, yAtV(0.92));
-  ctx.lineTo(w * 0.480, yAtV(0.28));
-  ctx.closePath();
-  ctx.fill();
+  // Mid-crown longitudinal cooling channels
+  drawVent(0.50, 0.34, 0.64, 0.034);
+  drawVent(0.365, 0.36, 0.68, 0.028);
+  drawVent(0.635, 0.36, 0.68, 0.028);
+  drawVent(0.245, 0.28, 0.60, 0.024);
+  drawVent(0.755, 0.28, 0.60, 0.024);
 
-  // Razor-sharp architectural Guelph crimson & gold aero speed-chamfer lines tracing twin crown shoulders
+  // Rear exhaust cooling ports
+  drawVent(0.50, 0.73, 0.87, 0.046);
+  drawVent(0.345, 0.74, 0.87, 0.034);
+  drawVent(0.655, 0.74, 0.87, 0.034);
+
+  // Crisp Guelph crimson & gold road-helmet accent ribs flanking vents
   for (const side of [-1, 1]) {
-    // Primary crimson chamfer ribbon sweeping from brow intake back to Kamm-tail wing
     ctx.fillStyle = '#9E1B32';
     ctx.beginPath();
-    ctx.moveTo(w * (0.5 + side * 0.132), yAtV(0.065));
-    ctx.lineTo(w * (0.5 + side * 0.168), yAtV(0.065));
-    ctx.lineTo(w * (0.5 + side * 0.215), yAtV(0.42));
-    ctx.lineTo(w * (0.5 + side * 0.175), yAtV(0.915));
-    ctx.lineTo(w * (0.5 + side * 0.148), yAtV(0.915));
-    ctx.lineTo(w * (0.5 + side * 0.186), yAtV(0.42));
+    ctx.moveTo(w * (0.5 + side * 0.285), yAtV(0.10));
+    ctx.lineTo(w * (0.5 + side * 0.312), yAtV(0.10));
+    ctx.lineTo(w * (0.5 + side * 0.335), yAtV(0.54));
+    ctx.lineTo(w * (0.5 + side * 0.292), yAtV(0.88));
+    ctx.lineTo(w * (0.5 + side * 0.268), yAtV(0.88));
+    ctx.lineTo(w * (0.5 + side * 0.310), yAtV(0.54));
     ctx.closePath();
     ctx.fill();
 
-    // Precision gold micro-pinline accent hugging outer edge of crimson aero shoulder
     ctx.strokeStyle = '#F5A623';
-    ctx.lineWidth = 3.2;
+    ctx.lineWidth = 3.0;
     ctx.beginPath();
-    ctx.moveTo(w * (0.5 + side * 0.173), yAtV(0.07));
-    ctx.lineTo(w * (0.5 + side * 0.220), yAtV(0.42));
-    ctx.lineTo(w * (0.5 + side * 0.180), yAtV(0.915));
+    ctx.moveTo(w * (0.5 + side * 0.316), yAtV(0.10));
+    ctx.lineTo(w * (0.5 + side * 0.339), yAtV(0.54));
+    ctx.lineTo(w * (0.5 + side * 0.296), yAtV(0.88));
     ctx.stroke();
-
-    // Sleek sculpted temple carbon-to-white slash + minimal pro-team geometric telemetry bars on ear fairing
-    ctx.fillStyle = '#141822';
-    ctx.beginPath();
-    ctx.moveTo(w * (0.5 + side * 0.335), yAtV(0.14));
-    ctx.lineTo(w * (0.5 + side * 0.265), yAtV(0.32));
-    ctx.lineTo(w * (0.5 + side * 0.295), yAtV(0.84));
-    ctx.lineTo(w * (0.5 + side * 0.335), yAtV(0.88));
-    ctx.closePath();
-    ctx.fill();
-
-    // Clean modern pro lateral exhaust channel recess along sculpted temple flute
-    ctx.fillStyle = '#090C12';
-    ctx.beginPath();
-    ctx.moveTo(w * (0.5 + side * 0.248), yAtV(0.24));
-    ctx.lineTo(w * (0.5 + side * 0.268), yAtV(0.27));
-    ctx.lineTo(w * (0.5 + side * 0.258), yAtV(0.68));
-    ctx.lineTo(w * (0.5 + side * 0.238), yAtV(0.64));
-    ctx.closePath();
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(226, 232, 240, 0.38)';
-    ctx.lineWidth = 2.0;
-    ctx.stroke();
-
-    // Crisp crimson & gold micro speed-slashes on temple fairing (hero Broadcast Cam side detail!)
-    ctx.fillStyle = '#9E1B32';
-    ctx.beginPath();
-    ctx.moveTo(w * (0.5 + side * 0.292), yAtV(0.22));
-    ctx.lineTo(w * (0.5 + side * 0.328), yAtV(0.16));
-    ctx.lineTo(w * (0.5 + side * 0.328), yAtV(0.24));
-    ctx.lineTo(w * (0.5 + side * 0.292), yAtV(0.30));
-    ctx.closePath();
-    ctx.fill();
-
-    // Subtle matte-gold pro spec micro-dots transitioning into rear Kamm-tail
-    for (let k = 0; k < 4; k++) {
-      const dx = w * (0.5 + side * (0.205 + k * 0.011));
-      const dy = yAtV(0.76 + k * 0.032);
-      ctx.fillStyle = `rgba(245, 166, 35, ${0.45 + k * 0.14})`;
-      ctx.beginPath();
-      ctx.arc(dx, dy, 2.2 + k * 0.35, 0, Math.PI * 2);
-      ctx.fill();
-    }
   }
 
-  // Ultra-crisp gold hairline outlining the front visor-dock brow arch
+  // Subtle gold hairline along lower front brow edge
   ctx.fillStyle = '#F5A623';
-  ctx.fillRect(w * 0.165, yAtV(0.056), w * 0.67, 3.2);
-
-  // Subtle recessed dark-carbon brow intake aperture shading (aligns with 3D NACA scoop & splitter fins)
-  ctx.fillStyle = '#07090F';
-  ctx.beginPath();
-  ctx.moveTo(w * 0.41, yAtV(0.075));
-  ctx.lineTo(w * 0.59, yAtV(0.075));
-  ctx.lineTo(w * 0.56, yAtV(0.20));
-  ctx.lineTo(w * 0.44, yAtV(0.20));
-  ctx.closePath();
-  ctx.fill();
-
-  // Rear Kamm-tail subtle matte-crimson aero lip accent
-  ctx.fillStyle = '#9E1B32';
-  ctx.fillRect(w * 0.34, yAtV(0.918), w * 0.32, 6);
+  ctx.fillRect(w * 0.14, yAtV(0.064), w * 0.72, 3.0);
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -1336,7 +1567,6 @@ function createShoeUpperTexture(maxAniso: number): THREE.CanvasTexture {
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, size, size);
 
-  // Subtle laser-perforated ventilation micro-dots across forefoot & midfoot
   ctx.fillStyle = 'rgba(30, 41, 59, 0.22)';
   for (let y = size * 0.22; y < size * 0.72; y += 14) {
     for (let x = 12; x < size - 12; x += 14) {
@@ -1346,7 +1576,6 @@ function createShoeUpperTexture(maxAniso: number): THREE.CanvasTexture {
     }
   }
 
-  // Dynamic crimson racing flash & dark carbon tongue accent
   ctx.fillStyle = '#C81E38';
   ctx.fillRect(0, size * 0.52, size, 16);
   ctx.fillStyle = '#151923';
@@ -1364,6 +1593,8 @@ export function createAvatarTextureBundle(maxAniso: number): AvatarTextureBundle
   const armMap = createAnatomicalArmTexture(maxAniso);
   const headMap = createHeadSkinTexture(maxAniso, 'male');
   const headMapFemale = createHeadSkinTexture(maxAniso, 'female');
+  const eyeMapMale = createEyeIrisTexture(maxAniso, 'male');
+  const eyeMapFemale = createEyeIrisTexture(maxAniso, 'female');
   const hairMap = createHairStrandTexture(maxAniso);
   const helmetMap = createHelmetLiveryTexture(maxAniso);
   const shoeMap = createShoeUpperTexture(maxAniso);
@@ -1374,6 +1605,8 @@ export function createAvatarTextureBundle(maxAniso: number): AvatarTextureBundle
     armMap,
     headMap,
     headMapFemale,
+    eyeMapMale,
+    eyeMapFemale,
     hairMap,
     helmetMap,
     shoeMap,
@@ -1383,6 +1616,8 @@ export function createAvatarTextureBundle(maxAniso: number): AvatarTextureBundle
       armMap.dispose();
       headMap.dispose();
       headMapFemale.dispose();
+      eyeMapMale.dispose();
+      eyeMapFemale.dispose();
       hairMap.dispose();
       helmetMap.dispose();
       shoeMap.dispose();
@@ -1395,41 +1630,37 @@ export function createAvatarTextureBundle(maxAniso: number): AvatarTextureBundle
 // ============================================================================
 
 /**
- * ONE Continuous Skinned Human Trunk:
+ * ONE Continuous Skinned Human Trunk (Athletic ~37.5° Pro Road Posture):
  * Seated Glutes/Pelvis (s=0) -> Waist -> Arched Thoracic Spine -> Ribcage & Shoulder Yoke -> Neck (s=1)
- * Built in torsoGroup local space, skinned to 4 hierarchical spine bones:
- *   0: pelvisBone (at s=0.08)
- *   1: lumbarBone (at s=0.34)
- *   2: thoraxBone (at s=0.68)
- *   3: neckBone   (at s=0.91)
+ * Uses RELATIVE morph targets (`morphTargetsRelative = true`):
+ *   [0] femaleMix  (0..1): narrower shoulders, cinched waist, fuller pelvis/glutes, athletic female chest contour, slender neck
+ *   [1] buildMorph (-0.55..1.0): BMI-driven muscular/heavy build fullness (traps, chest, obliques, midsection, glutes)
  */
 function createUnifiedSkinnedTrunkGeometry(includePocketRelief: boolean): {
   geometry: THREE.BufferGeometry;
   bonePositions: [THREE.Vector3, THREE.Vector3, THREE.Vector3, THREE.Vector3];
 } {
-  const rings = 46;
-  const segs = 40;
+  const rings = 52;
+  const segs = 44;
   const positions: number[] = [];
   const uvs: number[] = [];
   const skinIndices: number[] = [];
   const skinWeights: number[] = [];
   const indices: number[] = [];
 
-  // Organic curved human spine centerline from seated pelvis (s=0) through arched back up into skull base (s=1)
+  // C2-smooth anatomical pro road spine (~33° athletic WorldTour posture, sleek flat back, zero thoracic hump)
   const spineCenter = (s: number): [number, number, number] => {
-    if (s <= 0.89) {
-      const t = s / 0.89;
-      // Seated pelvis starts low & full on the saddle so upper thighs nest seamlessly with zero gap
-      const yLin = -0.064 + (0.214 - -0.064) * t;
-      const zLin = 0.094 + (-0.464 - 0.094) * t;
-      const archLift = Math.sin(Math.PI * Math.pow(t, 0.86)) * 0.052;
-      const archZ = Math.sin(Math.PI * t) * 0.014;
-      return [0, yLin + archLift, zLin + archZ];
-    } else {
-      // Smooth cervical neck sweep forward & slightly upward into skull base
-      const nt = (s - 0.89) / 0.11;
-      return [0, 0.214 + nt * 0.046, -0.464 - nt * 0.068];
-    }
+    const neckRamp = Math.pow(Math.max(0, (s - 0.82) / 0.18), 1.8);
+    const y =
+      -0.056 +
+      0.326 * s +
+      Math.sin(Math.PI * Math.pow(s, 0.95)) * 0.010 +
+      neckRamp * 0.044;
+    const z =
+      0.084 -
+      0.460 * s +
+      Math.sin(Math.PI * s) * 0.004;
+    return [0, y, z];
   };
 
   const centers: Array<[number, number, number]> = [];
@@ -1449,11 +1680,10 @@ function createUnifiedSkinnedTrunkGeometry(includePocketRelief: boolean): {
     dorsals.push([0, -tz, ty]); // R x T points dorsally up & back
   }
 
-  // Bone anchor points along the exact spine curve
   const p0 = spineCenter(0.10);
   const p1 = spineCenter(0.36);
   const p2 = spineCenter(0.68);
-  const p3 = spineCenter(0.90);
+  const p3 = spineCenter(0.89);
   const bonePositions: [THREE.Vector3, THREE.Vector3, THREE.Vector3, THREE.Vector3] = [
     new THREE.Vector3(p0[0], p0[1], p0[2]),
     new THREE.Vector3(p1[0], p1[1], p1[2]),
@@ -1461,67 +1691,106 @@ function createUnifiedSkinnedTrunkGeometry(includePocketRelief: boolean): {
     new THREE.Vector3(p3[0], p3[1], p3[2]),
   ];
 
-  // Watertight closed lateral half-width (rx) & dorsal-ventral half-depth (rd) profiles
-  // Male base profile + Female athletic morph target [0] (narrower shoulders, tapered waist, fuller pelvis/glutes, compressed skinsuit chest, slimmer neck)
+  // Male athletic base profile: natural V-taper into broad squared acromial shoulder girdle & sloping traps
   const widthPtsMale: Array<[number, number]> = [
-    [0.0, 0.0001], // watertight closed posterior glute/ischial dome
-    [0.025, 0.092],
-    [0.065, 0.144],
-    [0.125, 0.160], // full athletic glutes & lateral hip trochanter wrap over thigh roots
-    [0.21, 0.144],  // iliac crest transition
-    [0.34, 0.128],  // athletic tapered waist
-    [0.54, 0.156],  // expanding lats & ribcage
-    [0.74, 0.180],  // broad sculpted shoulders & deltoid root shelf
-    [0.82, 0.170],  // upper shoulder girdle
-    [0.875, 0.106], // trapezius slope into neck
-    [0.91, 0.055],  // base of neck
-    [0.96, 0.050],  // mid neck
-    [1.0, 0.044],   // skull junction (tucked inside cranium)
+    [0.0, 0.0001],
+    [0.025, 0.090],
+    [0.065, 0.138],
+    [0.125, 0.152],
+    [0.21, 0.138],
+    [0.35, 0.128], // athletic waist
+    [0.54, 0.152], // lower lats / ribcage
+    [0.68, 0.168], // upper chest & lats
+    [0.78, 0.178], // full anatomical shoulder girdle aligned with glenohumeral socket
+    [0.84, 0.160], // acromion / outer collarbone shelf (no early torpedo taper!)
+    [0.885, 0.098], // sloping trapezius yoke
+    [0.92, 0.057],  // muscular male neck base
+    [0.965, 0.052],
+    [1.0, 0.048],
   ];
   const depthPtsMale: Array<[number, number]> = [
     [0.0, 0.0001],
-    [0.025, 0.064],
-    [0.065, 0.098],
-    [0.135, 0.114], // full seated pelvis depth extending down cleanly to saddle & hip sockets
-    [0.23, 0.100],  // lower waist
-    [0.48, 0.108],  // ribcage
-    [0.68, 0.114],  // chest/thorax
-    [0.81, 0.100],  // upper chest/traps
-    [0.885, 0.068], // collar
-    [0.92, 0.054],  // neck
-    [1.0, 0.046],
+    [0.025, 0.060],
+    [0.065, 0.094],
+    [0.135, 0.106],
+    [0.25, 0.095],
+    [0.48, 0.102],
+    [0.68, 0.106], // athletic ribcage depth without dorsal bulge
+    [0.79, 0.096], // smooth shoulder-girdle depth
+    [0.855, 0.076], // clean clavicle / C7 transition
+    [0.90, 0.058],
+    [0.95, 0.052],
+    [1.0, 0.048],
   ];
 
+  // Female athletic profile (narrower shoulder girdle, cinched waist, fuller pelvis/glutes, slender neck)
   const widthPtsFemale: Array<[number, number]> = [
     [0.0, 0.0001],
-    [0.025, 0.096],
-    [0.065, 0.149],
-    [0.125, 0.168], // naturally fuller athletic female pelvis & glutes (watertight over hip sockets!)
-    [0.21, 0.149],  // sculpted hip curve
-    [0.34, 0.108],  // distinctly cinched athletic female waist
-    [0.54, 0.134],  // sleeker ribcage
-    [0.74, 0.148],  // narrower athletic female shoulders
-    [0.82, 0.140],  // refined upper shoulder girdle
-    [0.875, 0.090], // softer trapezius line
-    [0.91, 0.047],  // slenderer base of neck
-    [0.96, 0.043],  // slender mid neck
-    [1.0, 0.039],   // skull junction
+    [0.025, 0.095],
+    [0.065, 0.148],
+    [0.125, 0.166],
+    [0.21, 0.146],
+    [0.35, 0.104],
+    [0.54, 0.126],
+    [0.68, 0.138],
+    [0.78, 0.144],
+    [0.84, 0.128],
+    [0.885, 0.078],
+    [0.92, 0.045],
+    [0.965, 0.041],
+    [1.0, 0.038],
   ];
   const depthPtsFemale: Array<[number, number]> = [
     [0.0, 0.0001],
-    [0.025, 0.066],
-    [0.065, 0.100],
-    [0.135, 0.116], // full watertight seated pelvis
-    [0.23, 0.091],  // leaner tapered lower waist
-    [0.48, 0.098],  // sleeker ribcage depth
-    [0.68, 0.104],  // athletic thorax (bust sculpted cleanly on ventral chest below)
-    [0.81, 0.090],  // refined upper chest/traps
-    [0.885, 0.060], // sleeker collar
-    [0.92, 0.047],  // slender neck
-    [1.0, 0.041],
+    [0.025, 0.064],
+    [0.065, 0.098],
+    [0.135, 0.110],
+    [0.25, 0.085],
+    [0.48, 0.090],
+    [0.68, 0.094],
+    [0.79, 0.084],
+    [0.855, 0.064],
+    [0.90, 0.047],
+    [0.95, 0.042],
+    [1.0, 0.039],
   ];
 
-  const femalePositions: number[] = [];
+  // Heavy / Muscular BMI build profile (+1.0 morph target for high-BMI / powerhouse physique)
+  const widthPtsHeavy: Array<[number, number]> = [
+    [0.0, 0.0001],
+    [0.025, 0.104],
+    [0.065, 0.160],
+    [0.125, 0.178],
+    [0.21, 0.168],
+    [0.35, 0.164],
+    [0.54, 0.184],
+    [0.68, 0.198],
+    [0.78, 0.208],
+    [0.84, 0.188],
+    [0.885, 0.122],
+    [0.92, 0.068],
+    [0.965, 0.062],
+    [1.0, 0.056],
+  ];
+  const depthPtsHeavy: Array<[number, number]> = [
+    [0.0, 0.0001],
+    [0.025, 0.070],
+    [0.065, 0.112],
+    [0.135, 0.128],
+    [0.25, 0.126],
+    [0.48, 0.130],
+    [0.68, 0.132],
+    [0.79, 0.116],
+    [0.855, 0.090],
+    [0.90, 0.067],
+    [0.95, 0.060],
+    [1.0, 0.055],
+  ];
+
+  const femaleAbsPositions: number[] = [];
+  const heavyAbsPositions: number[] = [];
+  const femaleDeltaPositions: number[] = [];
+  const heavyDeltaPositions: number[] = [];
 
   for (let i = 0; i <= rings; i++) {
     const s = i / rings;
@@ -1531,18 +1800,21 @@ function createUnifiedSkinnedTrunkGeometry(includePocketRelief: boolean): {
     const baseRdM = lerpProfile(s, depthPtsMale);
     const baseRxF = lerpProfile(s, widthPtsFemale);
     const baseRdF = lerpProfile(s, depthPtsFemale);
+    const baseRxH = lerpProfile(s, widthPtsHeavy);
+    const baseRdH = lerpProfile(s, depthPtsHeavy);
 
     const gluteBand = smoothstep(0.02, 0.09, s) * (1 - smoothstep(0.19, 0.29, s));
     const spineBand = smoothstep(0.14, 0.24, s) * (1 - smoothstep(0.84, 0.91, s));
-    const scapBand = smoothstep(0.48, 0.68, s) * (1 - smoothstep(0.80, 0.90, s));
-    const trapsBand = smoothstep(0.75, 0.85, s) * (1 - smoothstep(0.90, 0.96, s));
-    const bellyBand = smoothstep(0.20, 0.32, s) * (1 - smoothstep(0.45, 0.60, s));
-    const chestBand = smoothstep(0.54, 0.72, s) * (1 - smoothstep(0.82, 0.90, s));
+    const scapBand = smoothstep(0.52, 0.70, s) * (1 - smoothstep(0.82, 0.90, s));
+    const shoulderYokeBand = smoothstep(0.64, 0.76, s) * (1 - smoothstep(0.84, 0.91, s));
+    const clavicleBand = Math.exp(-Math.pow((s - 0.835) / 0.032, 2));
+    const trapsBand = smoothstep(0.76, 0.855, s) * (1 - smoothstep(0.905, 0.96, s));
+    const bellyBand = smoothstep(0.20, 0.34, s) * (1 - smoothstep(0.48, 0.62, s));
+    const chestBand = smoothstep(0.54, 0.72, s) * (1 - smoothstep(0.82, 0.89, s));
     const bustBand = smoothstep(0.54, 0.64, s) * (1 - smoothstep(0.72, 0.81, s));
     const pocketBand = smoothstep(0.265, 0.30, s) * (1 - smoothstep(0.39, 0.42, s));
     const neckBand = smoothstep(0.89, 0.94, s);
 
-    // Smooth 4-bone spine skinning weights
     let b0 = 0;
     let b1 = 0;
     let w0 = 1;
@@ -1560,75 +1832,112 @@ function createUnifiedSkinnedTrunkGeometry(includePocketRelief: boolean): {
     } else {
       b0 = 2;
       b1 = 3;
-      w1 = smoothstep(0.78, 0.93, s);
+      w1 = smoothstep(0.78, 0.92, s);
       w0 = 1 - w1;
     }
 
     for (let j = 0; j <= segs; j++) {
       const u = j / segs;
       const theta = u * Math.PI * 2;
-      const dorsalCoord = -Math.cos(theta); // u=0.5 => +1 dorsal back
-      const rightCoord = -Math.sin(theta);  // u=0.25 => -1 left, u=0.75 => +1 right
+      const dorsalCoord = -Math.cos(theta);
+      const rightCoord = -Math.sin(theta);
+      const absRight = Math.abs(rightCoord);
       const backMask = Math.max(0, dorsalCoord);
       const frontMask = Math.max(0, -dorsalCoord);
 
-      // Sculpted dual gluteal lobes + midline cleft on pelvis (s=0.04..0.24)
-      const gluteLobe = Math.exp(-Math.pow((Math.abs(rightCoord) - 0.50) / 0.36, 2));
-      const gluteCleft = Math.exp(-Math.pow(rightCoord / 0.16, 2));
-      const gluteReliefM = backMask * gluteBand * (0.026 * gluteLobe - 0.012 * gluteCleft);
-      const gluteReliefF = backMask * gluteBand * (0.032 * gluteLobe - 0.013 * gluteCleft);
+      // Subtle squared-shoulder superellipse fill across upper chest & lateral shoulder corners (no dorsal hump!)
+      const cornerFactor = Math.sin(theta * 2) * Math.sin(theta * 2);
+      const thoraxCornerFill = shoulderYokeBand * cornerFactor * 0.055;
+      const dorsalFlatBand = smoothstep(0.32, 0.50, s) * (1 - smoothstep(0.84, 0.93, s));
+      // Real human ribcage projects ventrally while the thoracic spine stays sleek & flat along the back
+      const dorsalAsym = dorsalCoord > 0 ? 1 - dorsalFlatBand * 0.15 : 1 + dorsalFlatBand * 0.08;
 
-      // Ventral hip/saddle seat fullness wrapping seamlessly down into upper thighs (eliminates any hip/glute daylight gap!)
+      // Subtle forward scapular protraction at lateral shoulder corners when reaching for handlebars
+      const shoulderProtractZ = -Math.pow(absRight, 1.8) * shoulderYokeBand * 0.014;
+
+      const gluteLobe = Math.exp(-Math.pow((absRight - 0.50) / 0.36, 2));
+      const gluteCleft = Math.exp(-Math.pow(rightCoord / 0.16, 2));
+      const gluteReliefM = backMask * gluteBand * (0.024 * gluteLobe - 0.010 * gluteCleft);
+      const gluteReliefF = backMask * gluteBand * (0.032 * gluteLobe - 0.012 * gluteCleft);
+      const gluteReliefH = backMask * gluteBand * (0.030 * gluteLobe - 0.010 * gluteCleft);
+
       const hipSeatFill =
         frontMask *
         gluteBand *
-        (0.012 + 0.014 * Math.exp(-Math.pow((Math.abs(rightCoord) - 0.55) / 0.38, 2)));
+        (0.011 + 0.013 * Math.exp(-Math.pow((absRight - 0.55) / 0.38, 2)));
 
-      // Dorsal spinal furrow + erector spinae + shoulder blades (scapulae) + trapezius
-      const spineGroove = Math.exp(-Math.pow(rightCoord / 0.16, 2)) * 0.012 * spineBand;
-      const erectors = Math.exp(-Math.pow((Math.abs(rightCoord) - 0.38) / 0.24, 2)) * 0.009 * spineBand;
-      const scapulae = Math.exp(-Math.pow((Math.abs(rightCoord) - 0.50) / 0.24, 2)) * 0.016 * scapBand;
-      const trapsM = Math.exp(-Math.pow(rightCoord / 0.58, 2)) * 0.017 * trapsBand;
-      const trapsF = Math.exp(-Math.pow(rightCoord / 0.54, 2)) * 0.010 * trapsBand;
+      // Restrained, realistic back musculature (subtle spinal groove, flat athletic scapulae, lateral traps yoke — zero hump!)
+      const spineGroove = Math.exp(-Math.pow(rightCoord / 0.16, 2)) * 0.0055 * spineBand;
+      const erectors = Math.exp(-Math.pow((absRight - 0.38) / 0.24, 2)) * 0.0038 * spineBand;
+      const scapulae = Math.exp(-Math.pow((absRight - 0.50) / 0.24, 2)) * 0.0045 * scapBand;
+      const lateralTrapMask = Math.exp(-Math.pow((absRight - 0.52) / 0.32, 2));
+      const trapsM = lateralTrapMask * 0.0048 * trapsBand;
+      const trapsF = lateralTrapMask * 0.0024 * trapsBand;
+      const trapsH = lateralTrapMask * 0.0085 * trapsBand;
 
-      // Subtle lateral sternocleidomastoid tendons on neck
-      const neckTendons = Math.exp(-Math.pow((Math.abs(rightCoord) - 0.55) / 0.25, 2)) * 0.004 * neckBand;
+      // Subtle pectoral & clavicle definition across upper chest
+      const pecLobe = Math.exp(-Math.pow((absRight - 0.44) / 0.32, 2));
+      const clavicleRidge = frontMask * clavicleBand * Math.exp(-Math.pow((absRight - 0.48) / 0.34, 2)) * 0.0045;
 
-      // Smooth integrated 3-pocket lower-back jersey contour
+      const neckTendons = Math.exp(-Math.pow((absRight - 0.55) / 0.25, 2)) * 0.0030 * neckBand;
+
       let pocketExtra = 0;
       if (includePocketRelief && pocketBand > 0.001 && dorsalCoord > 0.42) {
         const uFromCenter = Math.abs(u - 0.5);
         const maskU = 1 - smoothstep(0.13, 0.155, uFromCenter);
         if (maskU > 0.001) {
           const bayRipple = 0.80 + 0.20 * Math.cos(((u - 0.5) / 0.050) * Math.PI * 2);
-          pocketExtra = 0.012 * pocketBand * maskU * bayRipple;
+          pocketExtra = 0.009 * pocketBand * maskU * bayRipple;
         }
       }
 
       const dorsalOffsetM =
-        gluteReliefM + backMask * (-spineGroove + erectors + scapulae + trapsM) + neckTendons * 0.5 + pocketExtra;
+        gluteReliefM + backMask * (-spineGroove + erectors + scapulae + trapsM) + neckTendons * 0.4 + pocketExtra;
       const dorsalOffsetF =
         gluteReliefF +
-        backMask * (-spineGroove * 0.95 + erectors * 0.8 + scapulae * 0.8 + trapsF) +
-        neckTendons * 0.35 +
+        backMask * (-spineGroove * 0.90 + erectors * 0.78 + scapulae * 0.72 + trapsF) +
+        neckTendons * 0.28 +
+        pocketExtra;
+      const dorsalOffsetH =
+        gluteReliefH +
+        backMask * (-spineGroove * 0.70 + erectors * 1.15 + scapulae * 1.10 + trapsH) +
+        neckTendons * 0.55 +
         pocketExtra;
 
-      // Ventral sculpting: full saddle seat + tucked aero abdomen + athletic chest (compressed skinsuit bust for female)
-      const ventralOffsetM = hipSeatFill + frontMask * (-0.015 * bellyBand + 0.013 * chestBand);
-      const bustLobe = Math.exp(-Math.pow((Math.abs(rightCoord) - 0.42) / 0.30, 2));
+      const ventralOffsetM =
+        hipSeatFill + frontMask * (-0.010 * bellyBand + (0.010 + 0.008 * pecLobe) * chestBand) + clavicleRidge;
+      const bustLobe = Math.exp(-Math.pow((absRight - 0.42) / 0.30, 2));
       const ventralOffsetF =
         hipSeatFill * 1.05 +
-        frontMask * (-0.017 * bellyBand + 0.005 * chestBand + 0.023 * bustBand * bustLobe);
+        frontMask * (-0.015 * bellyBand + 0.004 * chestBand + 0.024 * bustBand * bustLobe) +
+        clavicleRidge * 0.8;
+      const ventralOffsetH =
+        hipSeatFill * 1.15 +
+        frontMask * (0.016 * bellyBand + (0.018 + 0.009 * pecLobe) * chestBand) +
+        clavicleRidge * 0.6;
 
-      // Male base vertex
-      const localXM = rightCoord * (baseRxM + neckTendons);
-      const localDM = dorsalCoord * baseRdM + dorsalOffsetM - ventralOffsetM;
-      positions.push(cx + localXM, cy + dy * localDM, cz + dz * localDM);
+      const rxScale = 1 + thoraxCornerFill;
+      const rdScale = dorsalAsym * (1 + frontMask * thoraxCornerFill * 0.45);
 
-      // Female morph target vertex
-      const localXF = rightCoord * (baseRxF + neckTendons * 0.7);
-      const localDF = dorsalCoord * baseRdF + dorsalOffsetF - ventralOffsetF;
-      femalePositions.push(cx + localXF, cy + dy * localDF, cz + dz * localDF);
+      const mx = cx + rightCoord * (baseRxM * rxScale + neckTendons);
+      const localDM = dorsalCoord * baseRdM * rdScale + dorsalOffsetM - ventralOffsetM;
+      const my = cy + dy * localDM;
+      const mz = cz + dz * localDM + shoulderProtractZ;
+      positions.push(mx, my, mz);
+
+      const fx = cx + rightCoord * (baseRxF * rxScale + neckTendons * 0.65);
+      const localDF = dorsalCoord * baseRdF * rdScale + dorsalOffsetF - ventralOffsetF;
+      const fy = cy + dy * localDF;
+      const fz = cz + dz * localDF + shoulderProtractZ * 0.85;
+      femaleAbsPositions.push(fx, fy, fz);
+      femaleDeltaPositions.push(fx - mx, fy - my, fz - mz);
+
+      const hx = cx + rightCoord * (baseRxH * rxScale + neckTendons * 1.15);
+      const localDH = dorsalCoord * baseRdH * rdScale + dorsalOffsetH - ventralOffsetH;
+      const hy = cy + dy * localDH;
+      const hz = cz + dz * localDH + shoulderProtractZ * 1.05;
+      heavyAbsPositions.push(hx, hy, hz);
+      heavyDeltaPositions.push(hx - mx, hy - my, hz - mz);
 
       uvs.push(u, s);
       skinIndices.push(b0, b1, 0, 0);
@@ -1654,20 +1963,31 @@ function createUnifiedSkinnedTrunkGeometry(includePocketRelief: boolean): {
   geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(skinWeights, 4));
   geo.setIndex(indices);
   geo.computeVertexNormals();
+  const baseNormals = (geo.attributes.normal as THREE.BufferAttribute).array as Float32Array;
 
-  // Compute exact vertex normals for the Female morph target so lighting & Lycra sheen stay studio-accurate
-  const tmpFemaleGeo = new THREE.BufferGeometry();
-  tmpFemaleGeo.setAttribute('position', new THREE.Float32BufferAttribute(femalePositions, 3));
-  tmpFemaleGeo.setIndex(indices);
-  tmpFemaleGeo.computeVertexNormals();
-  const femaleNormals = new Float32Array(
-    (tmpFemaleGeo.attributes.normal as THREE.BufferAttribute).array as Float32Array
-  );
-  tmpFemaleGeo.dispose();
+  const computeDeltaNormals = (absPos: number[]): Float32Array => {
+    const tmp = new THREE.BufferGeometry();
+    tmp.setAttribute('position', new THREE.Float32BufferAttribute(absPos, 3));
+    tmp.setIndex(indices);
+    tmp.computeVertexNormals();
+    const targetNorm = (tmp.attributes.normal as THREE.BufferAttribute).array as Float32Array;
+    const delta = new Float32Array(targetNorm.length);
+    for (let k = 0; k < targetNorm.length; k++) {
+      delta[k] = targetNorm[k] - baseNormals[k];
+    }
+    tmp.dispose();
+    return delta;
+  };
 
-  geo.morphAttributes.position = [new THREE.Float32BufferAttribute(femalePositions, 3)];
-  geo.morphAttributes.normal = [new THREE.Float32BufferAttribute(femaleNormals, 3)];
-  geo.morphTargetsRelative = false;
+  geo.morphAttributes.position = [
+    new THREE.Float32BufferAttribute(femaleDeltaPositions, 3),
+    new THREE.Float32BufferAttribute(heavyDeltaPositions, 3),
+  ];
+  geo.morphAttributes.normal = [
+    new THREE.Float32BufferAttribute(computeDeltaNormals(femaleAbsPositions), 3),
+    new THREE.Float32BufferAttribute(computeDeltaNormals(heavyAbsPositions), 3),
+  ];
+  geo.morphTargetsRelative = true;
 
   return { geometry: geo, bonePositions };
 }
@@ -1678,10 +1998,10 @@ function createUnifiedSkinnedTrunkGeometry(includePocketRelief: boolean): {
  * Skinned to 2 sibling bones (0: thighBone at y=0, 1: shinBone at y=-BASE_THIGH_LEN) for zero-shear anthropometry!
  */
 function createContinuousSkinnedLegGeometry(side: 1 | -1): THREE.BufferGeometry {
-  const yTop = 0.072; // extends deep into pelvis/glutes so TDC hip flexion never opens a gap!
+  const yTop = 0.072;
   const yBot = -(BASE_THIGH_LEN + BASE_SHIN_LEN) - 0.024;
-  const span = yTop - yBot; // 0.956
-  const kneeT = (yTop + BASE_THIGH_LEN) / span; // ~0.5303
+  const span = yTop - yBot;
+  const kneeT = (yTop + BASE_THIGH_LEN) / span;
   const rings = 58;
   const segs = 28;
   const positions: number[] = [];
@@ -1690,27 +2010,26 @@ function createContinuousSkinnedLegGeometry(side: 1 | -1): THREE.BufferGeometry 
   const skinWeights: number[] = [];
   const indices: number[] = [];
 
-  // Watertight longitudinal profile [t in 0..1, radius]
   const rxPts: Array<[number, number]> = [
-    [0.0, 0.0001],  // watertight closed proximal hip dome inside pelvis (zero open-tube hole!)
-    [0.022, 0.058], // smooth hip head
-    [0.068, 0.080], // full upper hip / gluteal fold tie-in
-    [0.145, 0.081], // upper thigh / glute-hamstring junction
-    [0.285, 0.075], // mid-quad width
-    [0.425, 0.061], // lower thigh above knee
-    [0.525, 0.047], // knee joint
-    [0.60, 0.047],  // upper tibia
-    [0.69, 0.052],  // widest gastrocnemius calf
-    [0.815, 0.036], // lower soleus taper
-    [0.925, 0.026], // slender Achilles/ankle
-    [0.97, 0.029],  // malleoli ankle bones
-    [0.992, 0.022], // tucked smoothly inside shoe collar
-    [1.0, 0.0001],  // watertight closed bottom pole
+    [0.0, 0.0001],
+    [0.022, 0.058],
+    [0.068, 0.080],
+    [0.145, 0.081],
+    [0.285, 0.075],
+    [0.425, 0.061],
+    [0.525, 0.047],
+    [0.60, 0.047],
+    [0.69, 0.052],
+    [0.815, 0.036],
+    [0.925, 0.026],
+    [0.97, 0.029],
+    [0.992, 0.022],
+    [1.0, 0.0001],
   ];
   const rzPts: Array<[number, number]> = [
     [0.0, 0.0001],
     [0.022, 0.068],
-    [0.068, 0.095], // deep hip-glute anterior-posterior wrap
+    [0.068, 0.095],
     [0.145, 0.094],
     [0.285, 0.086],
     [0.425, 0.068],
@@ -1731,12 +2050,10 @@ function createContinuousSkinnedLegGeometry(side: 1 | -1): THREE.BufferGeometry 
     let rxBase = lerpProfile(t, rxPts);
     let rzBase = lerpProfile(t, rzPts);
 
-    // Realistic 1.5mm silicone bib-short compression indent at t = 0.366
     const cuffIndent = Math.exp(-Math.pow((t - 0.366) / 0.011, 2)) * 0.0018;
     rxBase = Math.max(0.0001, rxBase - cuffIndent);
     rzBase = Math.max(0.0001, rzBase - cuffIndent);
 
-    // Anatomical muscle sculpting envelopes across the continuous leg
     const hipGluteBridge = smoothstep(0.015, 0.065, t) * (1 - smoothstep(0.14, 0.24, t)) * 0.014;
     const quadSweep = smoothstep(0.08, 0.27, t) * (1 - smoothstep(0.40, 0.52, t)) * 0.0145;
     const vastusLat = smoothstep(0.12, 0.26, t) * (1 - smoothstep(0.38, 0.50, t)) * 0.010;
@@ -1749,7 +2066,6 @@ function createContinuousSkinnedLegGeometry(side: 1 | -1): THREE.BufferGeometry 
     const achillesRidge = smoothstep(0.77, 0.88, t) * (1 - smoothstep(0.955, 0.995, t)) * 0.0095;
     const shinCrest = smoothstep(0.57, 0.66, t) * (1 - smoothstep(0.89, 0.98, t)) * 0.0055;
 
-    // Smooth knee joint weight transition across t in [kneeT - 0.060, kneeT + 0.060]
     const baseShinW = smoothstep(kneeT - 0.060, kneeT + 0.060, t);
 
     for (let j = 0; j <= segs; j++) {
@@ -1758,31 +2074,27 @@ function createContinuousSkinnedLegGeometry(side: 1 | -1): THREE.BufferGeometry 
       const cx = Math.cos(theta);
       const cz = Math.sin(theta);
 
-      const anterior = Math.max(0, -cz); // -Z anterior quad / patella / shin
-      const posterior = Math.max(0, cz); // +Z posterior hamstring / calf / Achilles
+      const anterior = Math.max(0, -cz);
+      const posterior = Math.max(0, cz);
       const lateral = Math.max(0, side * cx);
       const medial = Math.max(0, -side * cx);
 
       let x = cx * rxBase;
       let z = cz * rzBase;
 
-      // Proximal medial-posterior glute-hamstring bridge so upper thigh melds seamlessly into seated pelvis
       x -= side * medial * hipGluteBridge * 0.85;
       z += posterior * hipGluteBridge;
 
-      // Thigh muscles
       z -= anterior * (quadSweep + 0.004 * vastusLat);
       x += side * lateral * vastusLat * (0.45 + 0.55 * anterior);
       x -= side * medial * vmoTeardrop * (0.40 + 0.60 * anterior);
       z -= anterior * medial * vmoTeardrop * 0.55;
       z += posterior * hamUpper;
 
-      // Sculpted kneecap & popliteal crease
       const kneeCenterMask = Math.exp(-Math.pow(cx / 0.52, 2));
       z -= anterior * patellaProj * kneeCenterMask;
       z -= posterior * poplitealHollow * kneeCenterMask;
 
-      // Twin gastrocnemius heads + subtle central cleft + Achilles tendon + anterior tibia crest
       const medLobe = Math.exp(-Math.pow((-side * cx - 0.42) / 0.38, 2));
       const latLobe = Math.exp(-Math.pow((side * cx - 0.42) / 0.38, 2));
       const calfCleft = Math.exp(-Math.pow(cx / 0.18, 2)) * 0.0038 * Math.exp(-Math.pow((t - 0.68) / 0.07, 2));
@@ -1796,12 +2108,11 @@ function createContinuousSkinnedLegGeometry(side: 1 | -1): THREE.BufferGeometry 
       const tibiaSharp = Math.exp(-Math.pow(cx / 0.30, 2));
       z -= anterior * shinCrest * tibiaSharp;
 
-      // Slightly tighter posterior knee bend vs smoother anterior patella stretch
       const shinW = Math.max(0, Math.min(1, baseShinW + (posterior - anterior) * 0.03 * Math.sin(Math.PI * baseShinW)));
       const thighW = 1 - shinW;
 
       positions.push(x, y, z);
-      uvs.push(u, 1 - t); // v=1 at hip (y=0 on canvas), v=0 at ankle (y=h on canvas)
+      uvs.push(u, 1 - t);
       skinIndices.push(0, 1, 0, 0);
       skinWeights.push(thighW, shinW, 0, 0);
     }
@@ -1830,48 +2141,51 @@ function createContinuousSkinnedLegGeometry(side: 1 | -1): THREE.BufferGeometry 
 
 /**
  * ONE Continuous Watertight Skinned Full-Length Arm + Ergonomic Gripping Hand:
- * Closed Deltoid Shoulder Root -> Bicep/Tricep -> Anatomical Elbow -> Forearm -> Wrist -> Closed Sculpted Hand
+ * Medially-tucked Seamless Deltoid Shoulder Root -> Natural Bicep/Tricep -> Anatomical Elbow -> Forearm -> Wrist -> Hand
  */
 function createContinuousSkinnedArmGeometry(side: 1 | -1): THREE.BufferGeometry {
-  const yTop = 0.032; // tucks smoothly inside trunk shoulder yoke
+  const yTop = 0.044;
   const totalLen = BASE_UPPER_ARM_LEN + BASE_FOREARM_LEN + BASE_HAND_LEN;
   const span = totalLen + yTop;
-  const elbowT = (yTop + BASE_UPPER_ARM_LEN) / span; // ~0.461
-  const wristT = (yTop + BASE_UPPER_ARM_LEN + BASE_FOREARM_LEN) / span; // ~0.860
-  const rings = 48;
-  const segs = 24;
+  const elbowT = (yTop + BASE_UPPER_ARM_LEN) / span;
+  const wristT = (yTop + BASE_UPPER_ARM_LEN + BASE_FOREARM_LEN) / span;
+  const rings = 50;
+  const segs = 26;
   const positions: number[] = [];
   const uvs: number[] = [];
   const skinIndices: number[] = [];
   const skinWeights: number[] = [];
   const indices: number[] = [];
 
+  // Realistic human arm cross-section (sleek athletic baseline that scales naturally with BMI)
   const rxPts: Array<[number, number]> = [
-    [0.0, 0.0001], // watertight closed shoulder pole inside torso yoke
-    [0.035, 0.046],
-    [0.105, 0.058], // full rounded athletic deltoid cap
-    [0.265, 0.050], // bicep/tricep belly
-    [0.445, 0.039], // elbow
-    [0.56, 0.042],  // muscular brachioradialis upper forearm
-    [0.75, 0.031],  // lower forearm taper
-    [0.855, 0.026], // slender wrist
-    [0.915, 0.036], // flattened hand metacarpals/palm width
-    [0.965, 0.032], // curled fingers wrapping aero grip
-    [0.992, 0.015],
-    [1.0, 0.0001],  // watertight closed fingertip cap
+    [0.0, 0.0001],
+    [0.028, 0.040],
+    [0.075, 0.054], // smooth deltoid shoulder cap tucked inside thorax yoke
+    [0.145, 0.052], // lower deltoid insertion
+    [0.290, 0.045], // realistic mid-bicep
+    [0.455, 0.036], // elbow joint
+    [0.575, 0.039], // brachioradialis upper forearm
+    [0.755, 0.029],
+    [0.860, 0.024], // slender wrist
+    [0.918, 0.034], // palm
+    [0.968, 0.030],
+    [0.992, 0.014],
+    [1.0, 0.0001],
   ];
   const rzPts: Array<[number, number]> = [
     [0.0, 0.0001],
-    [0.035, 0.048],
-    [0.105, 0.060],
-    [0.265, 0.054],
-    [0.445, 0.041],
-    [0.56, 0.040],
-    [0.75, 0.029],
-    [0.855, 0.023],
-    [0.915, 0.026],
-    [0.965, 0.028],
-    [0.992, 0.013],
+    [0.028, 0.044],
+    [0.075, 0.057],
+    [0.145, 0.055],
+    [0.290, 0.048],
+    [0.455, 0.038],
+    [0.575, 0.038],
+    [0.755, 0.027],
+    [0.860, 0.021],
+    [0.918, 0.026],
+    [0.968, 0.027],
+    [0.992, 0.012],
     [1.0, 0.0001],
   ];
 
@@ -1881,18 +2195,17 @@ function createContinuousSkinnedArmGeometry(side: 1 | -1): THREE.BufferGeometry 
     let rx = lerpProfile(t, rxPts);
     let rz = lerpProfile(t, rzPts);
 
-    // Subtle sleeve cuff compression indent at t = 0.305
-    const cuffIndent = Math.exp(-Math.pow((t - 0.305) / 0.012, 2)) * 0.0014;
+    const cuffIndent = Math.exp(-Math.pow((t - 0.305) / 0.012, 2)) * 0.0012;
     rx = Math.max(0.0001, rx - cuffIndent);
     rz = Math.max(0.0001, rz - cuffIndent);
 
-    // Sculpted deltoid flare laterally, tricep horseshoe posteriorly, olecranon elbow bump, and thumb-side palm contour
-    const deltoidFlare = Math.exp(-Math.pow((t - 0.11) / 0.08, 2)) * 0.0095;
-    const tricepSweep = Math.exp(-Math.pow((t - 0.27) / 0.10, 2)) * 0.0065;
-    const elbowBone = Math.exp(-Math.pow((t - elbowT) / 0.035, 2)) * 0.0055;
-    const thumbBump = Math.exp(-Math.pow((t - 0.92) / 0.032, 2)) * 0.0095;
+    // Medial inward tuck of the top shoulder dome so the root embeds invisibly inside the thorax socket (zero rear poke-out!)
+    const shoulderRootTuck = (1 - smoothstep(0.0, 0.135, t)) * 0.026;
+    const deltoidSweep = Math.exp(-Math.pow((t - 0.095) / 0.065, 2)) * 0.0075;
+    const tricepSweep = Math.exp(-Math.pow((t - 0.28) / 0.10, 2)) * 0.0055;
+    const elbowBone = Math.exp(-Math.pow((t - elbowT) / 0.034, 2)) * 0.0045;
+    const thumbBump = Math.exp(-Math.pow((t - 0.92) / 0.032, 2)) * 0.009;
 
-    // 3-bone smooth skinning weights (upper -> forearm -> hand)
     let b0 = 0;
     let b1 = 1;
     let w0 = 1;
@@ -1919,12 +2232,12 @@ function createContinuousSkinnedArmGeometry(side: 1 | -1): THREE.BufferGeometry 
       const medial = Math.max(0, -side * cx);
       const posterior = Math.max(0, cz);
 
-      let x = cx * rx;
+      // Shift top cap centerline medially into the chest/shoulder socket
+      let x = cx * rx - side * shoulderRootTuck;
       let z = cz * rz;
 
-      x += side * lateral * deltoidFlare;
+      x += side * lateral * deltoidSweep;
       z += posterior * (tricepSweep + elbowBone);
-      // Ergonomic thumb wrap on medial side of gloved hand
       x -= side * medial * thumbBump;
 
       positions.push(x, y, z);
@@ -1956,78 +2269,153 @@ function createContinuousSkinnedArmGeometry(side: 1 | -1): THREE.BufferGeometry 
 }
 
 /**
- * Refined high-resolution sculpted human head with Female morph target [0] + morph normals:
- * Male base: defined brow ridge, squarer mandibular jaw angle, balanced athletic chin.
- * Female morph: softer brow, higher cheekbones, sleeker V-tapered jawline, delicate nose & fuller lips.
+ * High-resolution (96x72) sculpted oval human head with 2 RELATIVE morph targets (`morphTargetsRelative = true`):
+ * - Dense 96x72 grid (~4.5 mm vertex spacing) eliminates triangular crinkling & aliasing on nose, eyes, lips, and jaw!
+ * - Smooth classical oval cranium + continuous inverted-egg jawline taper, broad C∞-smooth anatomical planes
+ *   (brow ridge, deeply recessed orbital eye sockets, sculpted nasal bridge & soft alar wings, natural maxillary mouth
+ *   volume, smooth upper/lower lips, tapered oval chin, and closely tucked anatomical ears).
  */
 function createRealisticHumanHeadGeometry(): THREE.BufferGeometry {
-  const geo = new THREE.SphereGeometry(0.092, 36, 28);
+  const geo = new THREE.SphereGeometry(0.092, 96, 72);
   const pos = geo.attributes.position as THREE.BufferAttribute;
-  const femalePos = new Float32Array(pos.count * 3);
+  const femaleAbsPos = new Float32Array(pos.count * 3);
+  const heavyAbsPos = new Float32Array(pos.count * 3);
+  const femaleDeltaPos = new Float32Array(pos.count * 3);
+  const heavyDeltaPos = new Float32Array(pos.count * 3);
 
-  const sculptVertex = (ox: number, oy: number, oz: number, isFemale: boolean): [number, number, number] => {
-    let x = ox * (isFemale ? 0.805 : 0.84);
-    let y = oy * (isFemale ? 1.095 : 1.11);
-    let z = oz * (isFemale ? 1.02 : 1.04);
+  const sculptVertex = (
+    ox: number,
+    oy: number,
+    oz: number,
+    variant: 'male' | 'female' | 'heavy'
+  ): [number, number, number] => {
+    const isFemale = variant === 'female';
+    const isHeavy = variant === 'heavy';
 
-    // Slight temple narrowing & parietal fullness
-    const upperMask = smoothstep(0.0, 0.06, y);
-    x *= 1 + upperMask * 0.04;
+    // Classic elongated oval adult human head proportions (front W/H ~0.57, 3/4 W/H ~0.62, side D/H ~0.72)
+    let x = ox * (isFemale ? 0.685 : isHeavy ? 0.770 : 0.725);
+    let y = oy * (isFemale ? 1.205 : isHeavy ? 1.245 : 1.245);
+    let z = oz * (isFemale ? 0.896 : isHeavy ? 0.922 : 0.910);
 
-    // Refined athletic jawline & chin taper (y < -0.01)
-    if (y < -0.01) {
-      const jawT = Math.min(1, (-y - 0.01) / 0.092);
-      x *= 1.0 - Math.pow(jawT, isFemale ? 1.06 : 1.15) * (isFemale ? 0.41 : 0.34);
-      if (z < 0) {
-        z *= 1.0 + jawT * (isFemale ? 0.13 : 0.16);
-      } else {
-        z *= 1.0 - jawT * 0.42;
-      }
-      // Mandibular jaw corner definition (stronger on male, smoother taper on female)
+    // Subtle upper-cranium egg fullness so the upper head forms a clean classical oval
+    const ny = oy / 0.092;
+    if (ny > 0.08) {
+      x *= 1.0 + smoothstep(0.08, 0.56, ny) * (1.0 - smoothstep(0.74, 1.0, ny)) * 0.036;
+    }
+
+    // Gentle lateral temporal planarization (smooth cranial sides without pinching temples narrower than cheeks)
+    const sidePlaneMask =
+      smoothstep(0.038, 0.062, Math.abs(x)) *
+      Math.exp(-Math.pow((y - 0.012) / 0.052, 2)) *
+      Math.exp(-Math.pow((z + 0.010) / 0.052, 2));
+    x -= Math.sign(x) * sidePlaneMask * (isHeavy ? 0.0012 : 0.0022);
+
+    // Gentle front face planarization so forehead & face read anatomically flat-sculpted rather than bulbous
+    const frontPlanarMask =
+      smoothstep(0.0, -0.055, oz) *
+      Math.exp(-(x * x) / 0.0022) *
+      Math.exp(-Math.pow((y - 0.020) / 0.056, 2));
+    z += frontPlanarMask * 0.0022;
+
+    // Smooth, continuous inverted-egg oval taper from cheekbones down into a tapered oval chin
+    const lowerT = smoothstep(0.016, -0.114, y);
+    if (lowerT > 0.0001) {
+      const taperExp = isFemale ? 1.02 : 1.12;
+      const taperAmt = isFemale ? 0.43 : isHeavy ? 0.27 : 0.35;
+      x *= 1.0 - Math.pow(lowerT, taperExp) * taperAmt;
+
+      // Tuck rear sub-occipital base smoothly upward & forward into the neck for a clean oval jawline in 3/4 & side views
+      const rearNeckMask = smoothstep(-0.010, 0.052, oz);
+      z *= 1.0 - lowerT * rearNeckMask * 0.34;
+      y += lowerT * rearNeckMask * 0.018;
+
+      // Subtle broad mandibular jaw contour (athletic structure without boxy lumps)
       const jawAngleMask =
-        Math.exp(-Math.pow((y + 0.052) / 0.022, 2)) *
-        Math.exp(-Math.pow((z + 0.012) / 0.032, 2));
-      x += Math.sign(x) * jawAngleMask * (isFemale ? 0.0022 : 0.008);
+        Math.exp(-Math.pow((y + 0.064) / 0.024, 2)) *
+        Math.exp(-Math.pow((z + 0.010) / 0.030, 2)) *
+        smoothstep(0.022, 0.048, Math.abs(x));
+      x += Math.sign(x) * jawAngleMask * (isFemale ? 0.0004 : isHeavy ? 0.0032 : 0.0018);
+
+      // Broad, soft sub-malar cheek plane transition (no pinched dents)
+      if (!isHeavy) {
+        const cheekPlane =
+          Math.exp(-Math.pow((Math.abs(x) - 0.040) / 0.018, 2)) *
+          Math.exp(-Math.pow((y + 0.044) / 0.022, 2)) *
+          Math.exp(-Math.pow((z + 0.036) / 0.028, 2));
+        x -= Math.sign(x) * cheekPlane * (isFemale ? 0.0018 : 0.0022);
+      } else {
+        const jowlMask =
+          Math.exp(-Math.pow((y + 0.052) / 0.026, 2)) *
+          Math.exp(-Math.pow((z + 0.032) / 0.032, 2));
+        x += Math.sign(x) * jowlMask * 0.0030;
+      }
     }
 
-    // Facial anatomy on anterior hemisphere (z < -0.015)
-    if (z < -0.015) {
-      const centerMask = Math.exp(-(x * x) / (isFemale ? 0.00031 : 0.00038));
-      // Brow ridge (softer on female)
-      const browY = Math.exp(-Math.pow((y - 0.020) / 0.014, 2));
-      const browX = Math.exp(-(x * x) / 0.0022);
-      z -= browX * browY * (isFemale ? 0.0032 : 0.0075);
+    // Smooth anterior facial anatomy (all features broad & smooth relative to 4.5 mm mesh spacing — zero crinkling!)
+    const frontFaceMask = smoothstep(0.005, -0.034, oz);
+    if (frontFaceMask > 0.0001) {
+      // Smooth athletic brow ridge vs soft female brow
+      const browY = Math.exp(-Math.pow((y - 0.025) / 0.015, 2));
+      const browX = Math.exp(-(x * x) / 0.0018);
+      z -= frontFaceMask * browX * browY * (isFemale ? 0.0016 : 0.0040);
 
-      // Sculpted nose bridge & tip
-      const noseY = Math.exp(-Math.pow((y + 0.014) / 0.019, 2));
-      z -= centerMask * noseY * (isFemale ? 0.0205 : 0.024);
-      const tipY = Math.exp(-Math.pow((y + 0.024) / 0.009, 2));
-      z -= centerMask * tipY * (isFemale ? 0.0065 : 0.007);
+      // Broad, clean orbital eye sockets recessed smoothly around the deeply seated 3D eye domes
+      const eyeX = Math.exp(-Math.pow((Math.abs(x) - 0.0234) / 0.0135, 2));
+      const eyeY = Math.exp(-Math.pow((y - 0.0065) / 0.0125, 2));
+      z += frontFaceMask * eyeX * eyeY * (isFemale ? 0.0068 : 0.0076);
 
-      // Recessed orbital eye sockets
-      const eyeX = Math.exp(-Math.pow((Math.abs(x) - 0.029) / 0.016, 2));
-      const eyeY = Math.exp(-Math.pow((y - 0.004) / 0.014, 2));
-      z += eyeX * eyeY * (isFemale ? 0.0095 : 0.011);
+      // Smooth upper/lower orbital lid rims framing the seated eye dome cleanly
+      const upperLidY = Math.exp(-Math.pow((y - 0.0155) / 0.0072, 2));
+      const lowerLidY = Math.exp(-Math.pow((y + 0.0025) / 0.0072, 2));
+      z -= frontFaceMask * eyeX * (upperLidY * 0.0022 + lowerLidY * 0.0014);
 
-      // Defined malar cheekbones (slightly higher & softer on female)
-      const cheekY = Math.exp(-Math.pow((y + (isFemale ? 0.018 : 0.022)) / 0.018, 2));
-      x += Math.sign(x) * eyeX * cheekY * (isFemale ? 0.0078 : 0.007);
-      z -= eyeX * cheekY * (isFemale ? 0.0052 : 0.004);
+      // Sculpted smooth nasal pyramid (bridge + rounded tip + soft alar wings)
+      const noseWidth = isFemale ? 0.00022 : 0.00029;
+      const noseCenter = Math.exp(-(x * x) / noseWidth);
+      const noseBridgeY = Math.exp(-Math.pow((y + 0.013) / 0.022, 2));
+      z -= frontFaceMask * noseCenter * noseBridgeY * (isFemale ? 0.0145 : 0.0175);
+      const noseTipY = Math.exp(-Math.pow((y + 0.025) / 0.011, 2));
+      z -= frontFaceMask * noseCenter * noseTipY * (isFemale ? 0.0040 : 0.0048);
+      const alarX = Math.exp(-Math.pow((Math.abs(x) - 0.0110) / 0.0078, 2));
+      const alarY = Math.exp(-Math.pow((y + 0.029) / 0.0090, 2));
+      z -= frontFaceMask * alarX * alarY * (isFemale ? 0.0024 : 0.0032);
+      x += frontFaceMask * Math.sign(x) * alarX * alarY * (isFemale ? 0.0010 : 0.0014);
 
-      // Subtle lip protrusion & chin contour
-      const lipX = Math.exp(-(x * x) / (isFemale ? 0.00048 : 0.00055));
-      const lipY = Math.exp(-Math.pow((y + 0.048) / 0.011, 2));
-      z -= lipX * lipY * (isFemale ? 0.0102 : 0.0085);
-      const chinY = Math.exp(-Math.pow((y + 0.077) / 0.014, 2));
-      z -= lipX * chinY * (isFemale ? 0.0062 : 0.009);
+      // Smooth high malar cheekbones blending seamlessly into the oval cheek curve
+      const cheekX = Math.exp(-Math.pow((Math.abs(x) - 0.035) / 0.018, 2));
+      const cheekY = Math.exp(-Math.pow((y + (isFemale ? 0.016 : 0.018)) / 0.018, 2));
+      x += frontFaceMask * Math.sign(x) * cheekX * cheekY * (isFemale ? 0.0024 : isHeavy ? 0.0034 : 0.0028);
+      z -= frontFaceMask * cheekX * cheekY * 0.0028;
+
+      // Subtle maxillary muzzle mound + smooth sculpted upper/lower lip volume (zero pinched mouth crease artifact!)
+      const muzzleMask =
+        Math.exp(-(x * x) / 0.00095) *
+        Math.exp(-Math.pow((y + 0.054) / 0.022, 2));
+      z -= frontFaceMask * muzzleMask * 0.0032;
+
+      const lipX = Math.exp(-(x * x) / (isFemale ? 0.00036 : 0.00044));
+      const upperLipY = Math.exp(-Math.pow((y + 0.048) / 0.0075, 2));
+      const lowerLipY = Math.exp(-Math.pow((y + 0.059) / 0.0078, 2));
+      z -= frontFaceMask * lipX * (upperLipY * (isFemale ? 0.0044 : 0.0036) + lowerLipY * (isFemale ? 0.0046 : 0.0036));
+
+      // Gentle labiomental dip above chin
+      const mentoY = Math.exp(-Math.pow((y + 0.072) / 0.0095, 2));
+      z += frontFaceMask * Math.exp(-(x * x) / 0.00060) * mentoY * 0.0020;
+
+      // Smooth elongated oval chin apex
+      const chinWidth = isFemale ? 0.00034 : 0.00050;
+      const chinX = Math.exp(-(x * x) / chinWidth);
+      const chinY = Math.exp(-Math.pow((y + 0.092) / 0.020, 2));
+      z -= frontFaceMask * chinX * chinY * (isFemale ? 0.0040 : 0.0056);
+      y -= frontFaceMask * chinX * chinY * (isFemale ? 0.0048 : 0.0064);
     }
 
-    // Subtle integrated anatomical ear contours
+    // Smooth, closely tucked anatomical outer ears along the oval sides (aligned with texture ear shading at y = -0.007)
     const earMask =
-      Math.exp(-Math.pow((y + 0.014) / 0.020, 2)) *
-      Math.exp(-Math.pow((z - 0.006) / 0.014, 2)) *
-      smoothstep(0.052, 0.070, Math.abs(x));
-    x += Math.sign(x) * earMask * (isFemale ? 0.011 : 0.013);
+      Math.exp(-Math.pow((y + 0.007) / 0.020, 2)) *
+      Math.exp(-Math.pow((z - 0.004) / 0.011, 2)) *
+      smoothstep(0.042, 0.058, Math.abs(x));
+    x += Math.sign(x) * earMask * (isFemale ? 0.0060 : 0.0072);
 
     return [x, y, z];
   };
@@ -2036,37 +2424,123 @@ function createRealisticHumanHeadGeometry(): THREE.BufferGeometry {
     const ox = pos.getX(i);
     const oy = pos.getY(i);
     const oz = pos.getZ(i);
-    const [mx, my, mz] = sculptVertex(ox, oy, oz, false);
-    const [fx, fy, fz] = sculptVertex(ox, oy, oz, true);
+    const [mx, my, mz] = sculptVertex(ox, oy, oz, 'male');
+    const [fx, fy, fz] = sculptVertex(ox, oy, oz, 'female');
+    const [hx, hy, hz] = sculptVertex(ox, oy, oz, 'heavy');
     pos.setXYZ(i, mx, my, mz);
-    femalePos[i * 3] = fx;
-    femalePos[i * 3 + 1] = fy;
-    femalePos[i * 3 + 2] = fz;
+
+    femaleAbsPos[i * 3] = fx;
+    femaleAbsPos[i * 3 + 1] = fy;
+    femaleAbsPos[i * 3 + 2] = fz;
+    femaleDeltaPos[i * 3] = fx - mx;
+    femaleDeltaPos[i * 3 + 1] = fy - my;
+    femaleDeltaPos[i * 3 + 2] = fz - mz;
+
+    heavyAbsPos[i * 3] = hx;
+    heavyAbsPos[i * 3 + 1] = hy;
+    heavyAbsPos[i * 3 + 2] = hz;
+    heavyDeltaPos[i * 3] = hx - mx;
+    heavyDeltaPos[i * 3 + 1] = hy - my;
+    heavyDeltaPos[i * 3 + 2] = hz - mz;
   }
 
   geo.computeVertexNormals();
+  const baseNormals = (geo.attributes.normal as THREE.BufferAttribute).array as Float32Array;
 
-  // Compute exact morph normals for Female head geometry
-  const tmpFemaleHead = geo.clone();
-  tmpFemaleHead.setAttribute('position', new THREE.Float32BufferAttribute(femalePos, 3));
-  tmpFemaleHead.computeVertexNormals();
-  const femaleNormals = new Float32Array(
-    (tmpFemaleHead.attributes.normal as THREE.BufferAttribute).array as Float32Array
-  );
-  tmpFemaleHead.dispose();
+  const computeDeltaNormals = (absPos: Float32Array): Float32Array => {
+    const tmp = geo.clone();
+    tmp.setAttribute('position', new THREE.Float32BufferAttribute(absPos, 3));
+    tmp.computeVertexNormals();
+    const targetNorm = (tmp.attributes.normal as THREE.BufferAttribute).array as Float32Array;
+    const delta = new Float32Array(targetNorm.length);
+    for (let k = 0; k < targetNorm.length; k++) {
+      delta[k] = targetNorm[k] - baseNormals[k];
+    }
+    tmp.dispose();
+    return delta;
+  };
 
-  geo.morphAttributes.position = [new THREE.Float32BufferAttribute(femalePos, 3)];
-  geo.morphAttributes.normal = [new THREE.Float32BufferAttribute(femaleNormals, 3)];
-  geo.morphTargetsRelative = false;
+  geo.morphAttributes.position = [
+    new THREE.Float32BufferAttribute(femaleDeltaPos, 3),
+    new THREE.Float32BufferAttribute(heavyDeltaPos, 3),
+  ];
+  geo.morphAttributes.normal = [
+    new THREE.Float32BufferAttribute(computeDeltaNormals(femaleAbsPos), 3),
+    new THREE.Float32BufferAttribute(computeDeltaNormals(heavyAbsPos), 3),
+  ];
+  geo.morphTargetsRelative = true;
 
   return geo;
 }
 
 /**
+ * Conformal Short Athletic Crew-Cut Hair Layer (Male Mode):
+ * Follows the exact oval cranium geometry with a smooth feathered loft fading flush into the hairline
+ * (no floating shell seam, no blocky sideburn boxes — temple fade & sideburns blend seamlessly on the skin map).
+ */
+function createMaleCrewCutHairGroup(isGhost: boolean): THREE.Group {
+  const group = new THREE.Group();
+  const crewMat = isGhost
+    ? new THREE.MeshStandardMaterial({
+        color: 0x38bdf8,
+        emissive: 0x0284c7,
+        emissiveIntensity: 0.55,
+        transparent: true,
+        opacity: 0.42,
+        roughness: 0.4,
+      })
+    : new THREE.MeshStandardMaterial({
+        color: 0x5c4532,
+        roughness: 0.90,
+        metalness: 0.02,
+      });
+
+  const capGeo = new THREE.SphereGeometry(0.092, 36, 22, 0, Math.PI * 2, 0.02, Math.PI * 0.34);
+  const cPos = capGeo.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < cPos.count; i++) {
+    const ox = cPos.getX(i);
+    const oy = cPos.getY(i);
+    const oz = cPos.getZ(i);
+
+    let x = ox * 0.725;
+    let y = oy * 1.245;
+    let z = oz * 0.910;
+
+    const ny = oy / 0.092;
+    if (ny > 0.08) {
+      x *= 1.0 + smoothstep(0.08, 0.56, ny) * (1.0 - smoothstep(0.74, 1.0, ny)) * 0.036;
+    }
+
+    const frontPlanarMask =
+      smoothstep(0.0, -0.055, oz) *
+      Math.exp(-(x * x) / 0.0022) *
+      Math.exp(-Math.pow((y - 0.020) / 0.056, 2));
+    z += frontPlanarMask * 0.0022;
+
+    // Smooth conformal 1.6 mm hair loft that feathers down to 0 mm flush at the hairline edge
+    const edgeFeather = smoothstep(0.050, 0.072, y);
+    const len = Math.hypot(x, y, z) || 1;
+    const loft = 0.0016 * edgeFeather;
+    x += (x / len) * loft;
+    y += (y / len) * loft;
+    z += (z / len) * loft;
+
+    if (oz > 0.01) {
+      y -= smoothstep(0.01, 0.080, oz) * smoothstep(0.095, 0.052, y) * 0.022;
+    }
+
+    cPos.setXYZ(i, x, y, z);
+  }
+  capGeo.computeVertexNormals();
+  const cap = new THREE.Mesh(capGeo, crewMat);
+  group.add(cap);
+
+  return group;
+}
+
+/**
  * Sculpted Flowing Aerodynamic Cycling Ponytail (Female Avatar):
- * Exits cleanly beneath the rear helmet retention port and sweeps backward over the upper back
- * with zero clipping, featuring a Guelph-crimson hair tie, organic multi-strand lofted volume,
- * and companion wind-swept wisps.
+ * Exits cleanly beneath the rear helmet retention port and sweeps backward over the upper back.
  */
 function createCyclingPonytailGroup(
   hairMat: THREE.Material,
@@ -2075,7 +2549,6 @@ function createCyclingPonytailGroup(
 ): THREE.Group {
   const group = new THREE.Group();
 
-  // Helper: build a watertight organic curved hair-lock loft along a gentle slipstream arc
   const buildHairLockGeo = (
     lengthZ: number,
     arcLiftY: number,
@@ -2098,7 +2571,6 @@ function createCyclingPonytailGroup(
       const cy = Math.sin(Math.PI * Math.pow(t, 0.78)) * arcLiftY + Math.pow(t, 1.55) * dropEndY;
       const cx = xOffset + Math.sin(t * Math.PI * 1.35) * xSway;
 
-      // Full root swelling slightly after hair tie, then tapering organically to a soft wispy point
       const env =
         t <= 0.001 || t >= 0.999
           ? 0.0001
@@ -2110,7 +2582,6 @@ function createCyclingPonytailGroup(
       for (let j = 0; j <= segs; j++) {
         const u = j / segs;
         const theta = u * Math.PI * 2;
-        // Subtle organic multi-strand ridges along circumference
         const ridge = 1 + 0.08 * Math.sin(theta * waveFreq + t * 4.5) * Math.sin(Math.PI * t);
         const px = cx + Math.cos(theta) * rx * ridge;
         const py = cy + Math.sin(theta) * ry * ridge;
@@ -2138,13 +2609,11 @@ function createCyclingPonytailGroup(
     return geo;
   };
 
-  // 1. Sleek gathered hair root tucked cleanly into occipital port beneath helmet tail
   const rootGather = new THREE.Mesh(new THREE.SphereGeometry(0.025, 14, 12), hairMat);
   rootGather.scale.set(1.15, 0.90, 1.35);
   rootGather.position.set(0, 0.002, -0.014);
   group.add(rootGather);
 
-  // 2. Guelph-crimson elastic hair tie + thin gold accent ring
   const hairTie = new THREE.Mesh(new THREE.TorusGeometry(0.0165, 0.0062, 10, 18), tieMat);
   hairTie.position.set(0, 0.002, 0.004);
   group.add(hairTie);
@@ -2153,24 +2622,22 @@ function createCyclingPonytailGroup(
   tieGoldRing.position.set(0, 0.002, 0.010);
   group.add(tieGoldRing);
 
-  // 3. Main flowing aerodynamic ponytail volume
   const mainTail = new THREE.Mesh(
-    buildHairLockGeo(0.215, 0.028, -0.018, 0, 0.005, 0.028, 0.022, 5),
+    buildHairLockGeo(0.215, 0.024, -0.024, 0, 0.005, 0.028, 0.022, 5),
     hairMat
   );
   mainTail.position.set(0, 0.003, 0.005);
   group.add(mainTail);
 
-  // 4. Twin subtle companion wind-swept wisps flanking the main ponytail for organic depth
   const leftWisp = new THREE.Mesh(
-    buildHairLockGeo(0.175, 0.022, -0.008, -0.012, -0.014, 0.013, 0.011, 3),
+    buildHairLockGeo(0.175, 0.018, -0.014, -0.012, -0.014, 0.013, 0.011, 3),
     hairMat
   );
   leftWisp.position.set(0, 0.006, 0.012);
   group.add(leftWisp);
 
   const rightWisp = new THREE.Mesh(
-    buildHairLockGeo(0.185, 0.031, -0.012, 0.011, 0.013, 0.013, 0.010, 4),
+    buildHairLockGeo(0.185, 0.026, -0.018, 0.011, 0.013, 0.013, 0.010, 4),
     hairMat
   );
   rightWisp.position.set(0, 0.001, 0.010);
@@ -2180,72 +2647,66 @@ function createCyclingPonytailGroup(
 }
 
 /**
- * Current WorldTour Pro-Level Wide-Body Aero-TT Helmet Shell (headGroup local space):
- * Inspired by Specialized S-Works TT5 / POC Procen Air / Kask Mistral:
- * - Sculpted protective aero ear/temple fairings sweeping smoothly over the ears
- * - Recessed central NACA brow intake channel + twin raised architectural aero crown shoulders
- * - Wide, razor-crisp truncated Kamm-tail rear fairing folding cleanly into a hollow diffuser cavity
- * - High rear occipital arch so the female rider's ponytail exits cleanly underneath with zero clipping
+ * Modern Vented WorldTour Pro Road Helmet Shell (headGroup local space):
+ * Inspired by Specialized S-Works Prevail 3 / Giro Aries / Kask Protone:
+ * - Compact, sculpted rounded road silhouette (NO TT Kamm-tail cone, NO ear fairings, NO dark visor!)
+ * - Exposes the full face, eyes, brow, hairline, and ears cleanly
+ * - Sculpted multi-rib crown cooling channels & subtle rear exhaust spoiler
  */
-function createMonocoqueAeroHelmetGeometry(): THREE.BufferGeometry {
-  const rings = 42; // longitudinal v from front visor-dock brow (0) to recessed rear Kamm-tail bulkhead (1)
-  const segs = 44;  // lateral wrap u from inner-left rim (0) -> crown (0.5) -> inner-right rim (1)
+function createMonocoqueRoadHelmetGeometry(): THREE.BufferGeometry {
+  const rings = 38;
+  const segs = 44;
   const positions: number[] = [];
   const uvs: number[] = [];
   const indices: number[] = [];
 
-  // Longitudinal Z profile: crisp aero brow (-0.156) -> wide Kammback trailing edge (+0.128) -> recessed diffuser bulkhead (+0.114)
+  // Compact oval road helmet Z span tailored to the elongated oval cranium
   const zPts: Array<[number, number]> = [
-    [0.0, -0.156],  // flush visor-dock brow center
-    [0.06, -0.144], // aggressive swept front brow
-    [0.18, -0.106], // temple fairing transition
-    [0.42, -0.036], // ear fairing midpoint
-    [0.68, 0.040],  // rear parietal body
-    [0.86, 0.096],  // Kamm-tail approach
-    [0.94, 0.126],  // sharp truncated Kammback rear trailing edge!
-    [0.965, 0.124], // chamfered diffuser lip
-    [1.0, 0.110],   // recessed dark diffuser inner bulkhead (creates real physical cavity depth!)
+    [0.0, -0.128],
+    [0.08, -0.116],
+    [0.22, -0.086],
+    [0.46, -0.034],
+    [0.72, 0.022],
+    [0.88, 0.062],
+    [0.955, 0.078],
+    [1.0, 0.066],
   ];
 
-  // Wide modern pro aero-body half-width (holds broad Kammback width instead of dated pointy cone!)
+  // Sleek slim pro road helmet half-width tailored closely to the oval cranium
   const halfWidthPts: Array<[number, number]> = [
-    [0.0, 0.0001], // watertight closed front brow pole
-    [0.04, 0.068], // broad modern rounded brow spanning flush over panoramic magnetic visor
-    [0.14, 0.096], // wide temple shoulder
-    [0.36, 0.105], // widest aero shell wrapping protective ear fairings cleanly outside ears
-    [0.62, 0.100], // wide-body mid-tail (modern pro aero signature)
-    [0.80, 0.088], // smooth airfoil convergence
-    [0.935, 0.072], // wide squared-off modern Kamm-tail rear opening!
-    [0.965, 0.064], // inner diffuser rim lip
-    [1.0, 0.0001], // closed recessed bulkhead center
+    [0.0, 0.0001],
+    [0.05, 0.054],
+    [0.18, 0.078],
+    [0.44, 0.086],
+    [0.68, 0.082],
+    [0.85, 0.069],
+    [0.955, 0.048],
+    [1.0, 0.0001],
   ];
 
-  // Aerodynamic crown profile: low wind-tunnel brow -> sleek flattened upper aero deck -> raised Kammback spoiler edge
+  // Tall oval dome crown height clearing the elongated cranium cleanly
   const crownHeightPts: Array<[number, number]> = [
-    [0.0, 0.040],  // low sleek brow hugging top of magnetic visor
-    [0.06, 0.076], // sculpted NACA brow rise
-    [0.20, 0.108], // upper forehead dome
-    [0.44, 0.118], // crown apex
-    [0.68, 0.112], // long flat aero upper deck
-    [0.86, 0.100], // subtle tail kick
-    [0.94, 0.092], // crisp Kamm-tail upper spoiler lip
-    [0.965, 0.088],
-    [1.0, 0.072],  // recessed diffuser bulkhead center
+    [0.0, 0.044],
+    [0.08, 0.084],
+    [0.24, 0.118],
+    [0.48, 0.132],
+    [0.72, 0.122],
+    [0.88, 0.098],
+    [0.955, 0.076],
+    [1.0, 0.060],
   ];
 
-  // Lower rim profile: hugs visor brow (+0.024) -> sweeps LOW over ears (-0.028) -> arches HIGH over occiput/ponytail (+0.054)
+  // Clean high road rim exposing the oval forehead/brow, ears, and ponytail cleanly
   const rimPts: Array<[number, number]> = [
-    [0.0, 0.032],   // center visor-dock brow bridge
-    [0.08, 0.020],  // outer brow arch above visor
-    [0.20, -0.008], // temple fairing drop
-    [0.34, -0.028], // signature pro aero ear fairing covering upper/mid ear!
-    [0.52, -0.024], // trailing edge of ear fairing
-    [0.66, 0.006],  // swept rise behind mastoid/ear
-    [0.78, 0.038],  // occipital arch lift
-    [0.88, 0.050],  // high rear clearance cleanly above female ponytail port!
-    [0.94, 0.055],  // Kammback lower diffuser lip
-    [0.965, 0.058],
-    [1.0, 0.070],   // recessed bulkhead center
+    [0.0, 0.040],
+    [0.10, 0.034],
+    [0.26, 0.024],
+    [0.46, 0.018], // stays cleanly ABOVE ears!
+    [0.68, 0.022],
+    [0.82, 0.034],
+    [0.92, 0.044], // high occipital arch above female ponytail port
+    [0.955, 0.048],
+    [1.0, 0.058],
   ];
 
   for (let i = 0; i <= rings; i++) {
@@ -2256,56 +2717,37 @@ function createMonocoqueAeroHelmetGeometry(): THREE.BufferGeometry {
     const botY = lerpProfile(v, rimPts);
     const domeH = Math.max(0.002, topY - botY);
 
-    // Sculpted modern industrial-design aero features along longitudinal span
-    const nacaBrowScoop = smoothstep(0.03, 0.09, v) * (1 - smoothstep(0.20, 0.34, v));
-    const shoulderRidgeV = smoothstep(0.08, 0.22, v) * (1 - smoothstep(0.92, 0.965, v));
-    const templeFluteV = smoothstep(0.18, 0.30, v) * (1 - smoothstep(0.76, 0.92, v));
-    const rearTailSquaring = smoothstep(0.68, 0.94, v) * (1 - smoothstep(0.955, 0.995, v));
+    const ventSpanV = smoothstep(0.08, 0.18, v) * (1 - smoothstep(0.84, 0.94, v));
+    const frontBrowScoop = smoothstep(0.03, 0.09, v) * (1 - smoothstep(0.24, 0.36, v));
 
     for (let j = 0; j <= segs; j++) {
       const u = j / segs;
-      // Wrap from inner-left lip (u=0) -> outer-left fairing -> crown (u=0.5) -> outer-right fairing -> inner-right lip (u=1)
-      const phi = -0.15 * Math.PI + u * (1.30 * Math.PI);
+      const phi = -0.14 * Math.PI + u * (1.28 * Math.PI);
       const cosP = Math.cos(phi);
       const sinP = Math.sin(phi);
 
-      const sideCoord = -cosP; // -1 left, 0 crown, +1 right
+      const sideCoord = -cosP;
       const absSide = Math.abs(sideCoord);
 
-      // Subtle architectural squaring toward the modern Kamm-tail rear (flat-ish top deck + crisp shoulders!)
-      const domeExp = 0.84 - rearTailSquaring * 0.24;
       let x = sideCoord * hw;
-      let y = botY + (sinP >= 0 ? Math.pow(sinP, domeExp) * domeH : sinP * 0.014);
+      let y = botY + (sinP >= 0 ? Math.pow(sinP, 0.86) * domeH : sinP * 0.012);
       let z = zBase;
 
-      // Subtle brow sweep curve: center front projects slightly farther forward to frame the curved visor flush
-      if (v < 0.24) {
-        const browSweep = (1 - smoothstep(0.0, 0.24, v)) * (1 - absSide * absSide);
-        z -= browSweep * 0.010;
+      if (v < 0.22) {
+        const browSweep = (1 - smoothstep(0.0, 0.22, v)) * (1 - absSide * absSide);
+        z -= browSweep * 0.008;
       }
 
-      if (sinP > 0.15) {
-        // 1. Recessed front NACA Venturi brow intake channel (center crown)
-        const nacaMask = Math.exp(-Math.pow(sideCoord / 0.24, 2));
-        y -= nacaMask * nacaBrowScoop * 0.0085;
-
-        // 2. Twin architectural raised aero shoulders (Specialized TT5 / POC Procen / Kask Nirvana silhouette!)
-        const shoulderMask = Math.exp(-Math.pow((absSide - 0.50) / 0.18, 2));
-        y += shoulderMask * shoulderRidgeV * 0.0055;
-        x += Math.sign(sideCoord) * shoulderMask * rearTailSquaring * 0.0045;
-
-        // 3. Recessed central spine airflow channel trailing back to Kamm-tail
-        const spineGroove = Math.exp(-Math.pow(sideCoord / 0.16, 2)) * 0.0038 * shoulderRidgeV;
-        y -= spineGroove;
-
-        // 4. Swept lateral temple aero exhaust flute
-        const fluteMask = Math.exp(-Math.pow((absSide - 0.78) / 0.11, 2));
-        x -= Math.sign(sideCoord) * fluteMask * templeFluteV * 0.0055;
+      if (sinP > 0.18) {
+        // Sculpted modern vented road helmet ribs & cooling flutes
+        const centerChannel = Math.exp(-Math.pow(sideCoord / 0.14, 2)) * 0.0055 * (ventSpanV + frontBrowScoop * 0.6);
+        const sideChannel = Math.exp(-Math.pow((absSide - 0.44) / 0.11, 2)) * 0.0052 * ventSpanV;
+        const outerRib = Math.exp(-Math.pow((absSide - 0.66) / 0.11, 2)) * 0.0038 * ventSpanV;
+        y += outerRib - centerChannel - sideChannel;
       }
 
-      // Solid polycarbonate/EPS rim thickness roll along bottom lip
       if (sinP < 0) {
-        x *= 0.87;
+        x *= 0.88;
       }
 
       positions.push(x, y, z);
@@ -2320,7 +2762,6 @@ function createMonocoqueAeroHelmetGeometry(): THREE.BufferGeometry {
       const b = a + 1;
       const c = (i + 1) * stride + j;
       const d = c + 1;
-      // Outward winding: (+Z) x (+X) = +Y at crown
       indices.push(a, c, b, b, c, d);
     }
   }
@@ -2334,86 +2775,21 @@ function createMonocoqueAeroHelmetGeometry(): THREE.BufferGeometry {
 }
 
 /**
- * Flush-Docked Panoramic Magnetic TT Visor Shield (headGroup local space):
- * Sweeps seamlessly from temple fairing to temple fairing (-96° to +96°), docking right up into
- * the helmet's front brow arch with a sculpted ergonomic nose-bridge cutout so the nose tip, lips,
- * and jawline remain crisp and visible underneath.
+ * Composite Multi-Part Modern Vented Pro Road Helmet Assembly (NO dark visor, NO TT tail!):
+ * 1. Compact monocoque vented road polycarbonate shell
+ * 2. 3D recessed front brow cooling vents + matte carbon air-bridge ribs
+ * 3. Rear exhaust cooling grille + subtle safety reflector strip
+ * 4. Matte-graphite EPS inner impact liner
+ * 5. Rear occipital micro-adjust retention cradle & knurled fit dial
+ * 6. Flat Y-divider road straps framing the exposed ears + compact chin buckle
  */
-function createProMagneticVisorGeometry(): THREE.BufferGeometry {
-  const segsU = 32; // lateral wrap from left temple fairing (-1) to right temple fairing (+1)
-  const segsV = 14; // vertical sweep from upper brow dock (0) to lower cheek/nose rim (1)
-  const positions: number[] = [];
-  const uvs: number[] = [];
-  const indices: number[] = [];
-
-  const maxTheta = Math.PI * 0.54; // ~97° wrap each side -> tucks cleanly beneath temple fairings!
-
-  for (let i = 0; i <= segsV; i++) {
-    const v = i / segsV; // 0 = upper brow seal, 1 = lower cheek/nose-arch edge
-    for (let j = 0; j <= segsU; j++) {
-      const u = j / segsU;
-      const s = u * 2 - 1; // -1 left temple -> 0 front center -> +1 right temple
-      const absS = Math.abs(s);
-      const theta = s * maxTheta;
-
-      // Upper edge hugs directly inside helmet front brow arch; lower edge frames cheeks + sculpted nose-bridge arch
-      const yTop = 0.036 - 0.016 * Math.pow(absS, 1.55);
-      const noseArchLift = Math.exp(-Math.pow(s / 0.16, 2)) * 0.015;
-      const templeTaperLift = smoothstep(0.68, 1.0, absS) * 0.012;
-      const yBot = -0.028 + noseArchLift + templeTaperLift;
-
-      const y = yTop + (yBot - yTop) * v;
-
-      // Cylindrical-toric panoramic aerodynamic curvature centered at (0, *, -0.056)
-      // Projects cleanly 6mm ahead of nose bridge while tucking neatly inside the helmet temple fairings!
-      const rx = 0.0955 - 0.0025 * v;
-      const rz = 0.111 - 0.005 * v + Math.sin(Math.PI * v) * 0.0045;
-      const x = Math.sin(theta) * rx;
-      const z = -0.056 - Math.cos(theta) * rz;
-
-      positions.push(x, y, z);
-      uvs.push(u, 1 - v);
-    }
-  }
-
-  const stride = segsU + 1;
-  for (let i = 0; i < segsV; i++) {
-    for (let j = 0; j < segsU; j++) {
-      const a = i * stride + j;
-      const b = a + 1;
-      const c = (i + 1) * stride + j;
-      const d = c + 1;
-      // At front center (-Z): +u is +X, +v is -Y => (+X) x (-Y) = -Z (OUTWARD!) => (a, b, c) & (b, d, c)
-      indices.push(a, b, c, b, d, c);
-    }
-  }
-
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  geo.setIndex(indices);
-  geo.computeVertexNormals();
-  return geo;
-}
-
-/**
- * Composite Multi-Part WorldTour Pro Aero-TT Helmet Assembly (headGroup local space):
- * 1. Sculpted monocoque polycarbonate shell with wide ear fairings & truncated Kamm-tail
- * 2. Flush-docked iridescent panoramic magnetic visor + matte brow-seal gasket
- * 3. 3D Front NACA Venturi intake scoop + twin vertical titanium aero splitter vanes
- * 4. Recessed rear Kamm-tail exhaust diffuser + 4 vertical carbon exhaust vanes + horizontal spoiler bridge
- * 5. Dark EPS inner impact liner
- * 6. Rear occipital micro-adjust retention cradle & knurled fit dial (clears female ponytail cleanly!)
- * 7. Flat aero Y-divider straps + ear tri-glide clips + compact chin buckle
- */
-function createProAeroHelmetGroup(options: {
+function createProRoadHelmetGroup(options: {
   isGhost: boolean;
   helmetMat: THREE.Material;
   helmetInnerMat: THREE.Material;
   matteCarbonMat: THREE.Material;
   darkAlloyMat: THREE.Material;
   accentMat: THREE.Material;
-  visorMat: THREE.Material;
 }): THREE.Group {
   const {
     isGhost,
@@ -2422,155 +2798,122 @@ function createProAeroHelmetGroup(options: {
     matteCarbonMat,
     darkAlloyMat,
     accentMat,
-    visorMat,
   } = options;
 
   const group = new THREE.Group();
 
-  // 1. Primary monocoque pro aero-TT shell
-  const helmetShell = new THREE.Mesh(createMonocoqueAeroHelmetGeometry(), helmetMat);
+  // 1. Compact monocoque pro road shell
+  const helmetShell = new THREE.Mesh(createMonocoqueRoadHelmetGeometry(), helmetMat);
   if (!isGhost) helmetShell.castShadow = true;
   group.add(helmetShell);
 
-  // 2. Flush-docked panoramic magnetic TT visor shield
-  const visorGeo = createProMagneticVisorGeometry();
-  const visorMesh = new THREE.Mesh(visorGeo, visorMat);
-  group.add(visorMesh);
-
-  // Matte silicone upper visor-dock seal gasket & subtle lower temple bevel trim
-  const dockCurvePts: THREE.Vector3[] = [];
-  for (let k = 0; k <= 16; k++) {
-    const s = (k / 16) * 2 - 1;
-    const theta = s * Math.PI * 0.53;
-    const y = 0.0365 - 0.016 * Math.pow(Math.abs(s), 1.55);
-    const x = Math.sin(theta) * 0.0965;
-    const z = -0.056 - Math.cos(theta) * 0.1115;
-    dockCurvePts.push(new THREE.Vector3(x, y, z));
-  }
-  const dockSealCurve = new THREE.CatmullRomCurve3(dockCurvePts);
-  group.add(
-    new THREE.Mesh(new THREE.TubeGeometry(dockSealCurve, 28, 0.0028, 7, false), helmetInnerMat)
-  );
-
   if (!isGhost) {
-    // 3. Recessed 3D Front NACA Venturi Intake Scoop + Twin Vertical Aero Splitter Vanes (hero Broadcast Cam detail!)
-    const intakeScoopGeo = new THREE.BoxGeometry(0.052, 0.015, 0.034);
-    const intakeScoop = new THREE.Mesh(intakeScoopGeo, helmetInnerMat);
-    intakeScoop.position.set(0, 0.068, -0.132);
-    intakeScoop.rotation.x = 0.62;
-    group.add(intakeScoop);
+    // 2. Sculpted 3D front brow cooling vents (center + left/right) with carbon vent bridges
+    const centerVent = new THREE.Mesh(new THREE.BoxGeometry(0.034, 0.018, 0.024), helmetInnerMat);
+    centerVent.position.set(0, 0.072, -0.114);
+    centerVent.rotation.x = 0.56;
+    group.add(centerVent);
 
-    // Twin precision vertical aero intake splitter vanes inside the front NACA brow scoop
-    for (const sx of [-0.012, 0.012]) {
-      const vane = new THREE.Mesh(new THREE.BoxGeometry(0.0028, 0.017, 0.032), darkAlloyMat);
-      vane.position.set(sx, 0.071, -0.135);
-      vane.rotation.x = 0.62;
-      group.add(vane);
+    for (const sx of [-0.040, 0.040]) {
+      const sideVent = new THREE.Mesh(new THREE.BoxGeometry(0.024, 0.015, 0.022), helmetInnerMat);
+      sideVent.position.set(sx, 0.068, -0.103);
+      sideVent.rotation.set(0.50, -Math.sign(sx) * 0.42, 0);
+      group.add(sideVent);
     }
 
-    // 4. Recessed Rear Kamm-Tail Diffuser Exhaust Grille + 4 Vertical Aero Vanes + Horizontal Aero Bridge (hero Chase Cam detail!)
-    const rearCavityMat = helmetInnerMat;
-    const diffuserBackplate = new THREE.Mesh(
-      new THREE.BoxGeometry(0.118, 0.030, 0.012),
-      rearCavityMat
-    );
-    diffuserBackplate.position.set(0, 0.072, 0.114);
-    group.add(diffuserBackplate);
+    // Precision carbon front vent reinforcement bridge
+    const ventBridge = new THREE.Mesh(new THREE.BoxGeometry(0.040, 0.0038, 0.010), matteCarbonMat);
+    ventBridge.position.set(0, 0.074, -0.120);
+    ventBridge.rotation.x = 0.56;
+    group.add(ventBridge);
 
-    // 4 sculpted vertical carbon diffuser exhaust vanes inside the wide Kammback cutoff
-    for (const vx of [-0.042, -0.015, 0.015, 0.042]) {
-      const fin = new THREE.Mesh(new THREE.BoxGeometry(0.0036, 0.030, 0.020), matteCarbonMat);
-      fin.position.set(vx, 0.0725, 0.118);
+    // 3. Rear cooling exhaust ports & subtle crimson micro-reflector
+    const rearExhaust = new THREE.Mesh(new THREE.BoxGeometry(0.088, 0.024, 0.012), helmetInnerMat);
+    rearExhaust.position.set(0, 0.064, 0.069);
+    group.add(rearExhaust);
+
+    for (const vx of [-0.029, 0, 0.029]) {
+      const fin = new THREE.Mesh(new THREE.BoxGeometry(0.0038, 0.024, 0.015), matteCarbonMat);
+      fin.position.set(vx, 0.064, 0.072);
       group.add(fin);
     }
 
-    // Horizontal matte-carbon aero bridge spoiler spanning the wide Kamm-tail diffuser opening
-    const spoilerBridge = new THREE.Mesh(new THREE.BoxGeometry(0.122, 0.0045, 0.014), matteCarbonMat);
-    spoilerBridge.position.set(0, 0.074, 0.123);
-    group.add(spoilerBridge);
-
-    // Subtle crisp pro reflective crimson micro-strip on lower Kamm-tail diffuser lip
-    const tailReflector = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.004, 0.005), accentMat);
-    tailReflector.position.set(0, 0.059, 0.124);
+    const tailReflector = new THREE.Mesh(new THREE.BoxGeometry(0.034, 0.004, 0.005), accentMat);
+    tailReflector.position.set(0, 0.050, 0.076);
     group.add(tailReflector);
 
-    // 5. Internal Matte-Graphite EPS Impact Liner Cap tucked smoothly inside shell
+    // 4. Internal matte-graphite EPS impact liner (tucked cleanly above helmet rim with zero forehead/temple poke-through)
     const innerLiner = new THREE.Mesh(
-      new THREE.SphereGeometry(0.095, 20, 12, 0, Math.PI * 2, 0, Math.PI * 0.54),
+      new THREE.SphereGeometry(0.093, 20, 12, 0, Math.PI * 2, 0, Math.PI * 0.46),
       helmetInnerMat
     );
-    innerLiner.scale.set(0.95, 0.92, 1.12);
-    innerLiner.position.set(0, 0.010, -0.036);
+    innerLiner.scale.set(0.79, 0.90, 0.88);
+    innerLiner.position.set(0, 0.036, -0.028);
     group.add(innerLiner);
 
-    // 6. Pro Occipital Retention Fit Cradle & Knurled Micro-Adjust Dial (positioned cleanly BELOW ponytail port!)
+    // 5. Rear occipital retention cradle & micro-adjust dial (clears female ponytail cleanly!)
     const cradleCurve = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(-0.078, 0.012, 0.002),
-      new THREE.Vector3(-0.056, -0.004, 0.050),
-      new THREE.Vector3(0.0, -0.008, 0.068),
-      new THREE.Vector3(0.056, -0.004, 0.050),
-      new THREE.Vector3(0.078, 0.012, 0.002),
+      new THREE.Vector3(-0.071, 0.020, -0.006),
+      new THREE.Vector3(-0.052, 0.000, 0.036),
+      new THREE.Vector3(0.0, -0.006, 0.052),
+      new THREE.Vector3(0.052, 0.000, 0.036),
+      new THREE.Vector3(0.071, 0.020, -0.006),
     ]);
-    group.add(new THREE.Mesh(new THREE.TubeGeometry(cradleCurve, 22, 0.0042, 6, false), helmetInnerMat));
+    group.add(new THREE.Mesh(new THREE.TubeGeometry(cradleCurve, 22, 0.0038, 6, false), helmetInnerMat));
 
     const fitDial = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.0115, 0.0115, 0.007, 16),
+      new THREE.CylinderGeometry(0.0105, 0.0105, 0.007, 16),
       darkAlloyMat
     );
     fitDial.rotation.x = Math.PI * 0.52;
-    fitDial.position.set(0, -0.008, 0.071);
+    fitDial.position.set(0, -0.006, 0.055);
     group.add(fitDial);
 
     const dialCap = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.0052, 0.0052, 0.008, 12),
+      new THREE.CylinderGeometry(0.0048, 0.0048, 0.008, 12),
       accentMat
     );
     dialCap.rotation.x = Math.PI * 0.52;
-    dialCap.position.set(0, -0.008, 0.0715);
+    dialCap.position.set(0, -0.006, 0.0555);
     group.add(dialCap);
 
-    // 7. Flat Pro Aero Y-Straps (front temple + rear mastoid arms -> ear tri-glide -> jawline -> chin buckle)
+    // 6. Flat Road Y-Straps framing exposed ears with clean cheek clearance -> oval jawline -> chin buckle
     for (const side of [-1, 1] as const) {
-      // Front upper Y-strap arm emerging cleanly from beneath ear fairing
       const frontYCurve = new THREE.CatmullRomCurve3([
-        new THREE.Vector3(side * 0.082, -0.014, -0.044),
-        new THREE.Vector3(side * 0.072, -0.042, -0.046),
-        new THREE.Vector3(side * 0.062, -0.060, -0.044),
+        new THREE.Vector3(side * 0.076, 0.018, -0.040),
+        new THREE.Vector3(side * 0.072, -0.022, -0.042),
+        new THREE.Vector3(side * 0.061, -0.062, -0.042),
       ]);
-      const frontYGeo = new THREE.TubeGeometry(frontYCurve, 10, 0.0028, 6, false);
+      const frontYGeo = new THREE.TubeGeometry(frontYCurve, 10, 0.0024, 6, false);
       frontYGeo.scale(0.55, 1.0, 1.45);
       group.add(new THREE.Mesh(frontYGeo, helmetInnerMat));
 
-      // Rear upper Y-strap arm sweeping cleanly behind ear
       const rearYCurve = new THREE.CatmullRomCurve3([
-        new THREE.Vector3(side * 0.080, -0.006, -0.008),
-        new THREE.Vector3(side * 0.070, -0.038, -0.026),
-        new THREE.Vector3(side * 0.062, -0.060, -0.044),
+        new THREE.Vector3(side * 0.074, 0.018, -0.008),
+        new THREE.Vector3(side * 0.068, -0.024, -0.021),
+        new THREE.Vector3(side * 0.061, -0.062, -0.042),
       ]);
-      const rearYGeo = new THREE.TubeGeometry(rearYCurve, 10, 0.0028, 6, false);
+      const rearYGeo = new THREE.TubeGeometry(rearYCurve, 10, 0.0024, 6, false);
       rearYGeo.scale(0.55, 1.0, 1.45);
       group.add(new THREE.Mesh(rearYGeo, helmetInnerMat));
 
-      // Sleek matte aero Y-divider tri-glide clip right below ear
-      const yClip = new THREE.Mesh(new THREE.BoxGeometry(0.0045, 0.011, 0.010), darkAlloyMat);
-      yClip.position.set(side * 0.062, -0.060, -0.044);
+      const yClip = new THREE.Mesh(new THREE.BoxGeometry(0.0042, 0.011, 0.010), darkAlloyMat);
+      yClip.position.set(side * 0.061, -0.062, -0.042);
       yClip.rotation.y = side * 0.25;
       group.add(yClip);
 
-      // Lower flat chin strap hugging smoothly under jawline to chin buckle
       const chinCurve = new THREE.CatmullRomCurve3([
-        new THREE.Vector3(side * 0.062, -0.060, -0.044),
-        new THREE.Vector3(side * 0.040, -0.084, -0.056),
-        new THREE.Vector3(0, -0.096, -0.064),
+        new THREE.Vector3(side * 0.061, -0.062, -0.042),
+        new THREE.Vector3(side * 0.038, -0.095, -0.052),
+        new THREE.Vector3(0, -0.114, -0.058),
       ]);
-      const chinGeo = new THREE.TubeGeometry(chinCurve, 10, 0.0030, 6, false);
+      const chinGeo = new THREE.TubeGeometry(chinCurve, 10, 0.0025, 6, false);
       chinGeo.scale(0.60, 1.0, 1.45);
       group.add(new THREE.Mesh(chinGeo, helmetInnerMat));
     }
 
-    // Compact magnetic aero chin buckle beneath jaw
-    const chinBuckle = new THREE.Mesh(new THREE.BoxGeometry(0.016, 0.007, 0.011), darkAlloyMat);
-    chinBuckle.position.set(0, -0.096, -0.064);
+    const chinBuckle = new THREE.Mesh(new THREE.BoxGeometry(0.015, 0.007, 0.010), darkAlloyMat);
+    chinBuckle.position.set(0, -0.114, -0.058);
     group.add(chinBuckle);
   }
 
@@ -2578,7 +2921,7 @@ function createProAeroHelmetGroup(options: {
 }
 
 /**
- * Sleek aerodynamic carbon road/TT racing shoe (contoured outsole + sculpted upper + molded heel counter)
+ * Sleek aerodynamic carbon road racing shoe (contoured outsole + sculpted upper + molded heel counter)
  */
 function createSculptedCyclingShoeParts(side: 1 | -1): {
   soleGeo: THREE.BufferGeometry;
@@ -2691,7 +3034,7 @@ function createSculptedCyclingShoeParts(side: 1 | -1): {
 }
 
 // ============================================================================
-// 3. ASSEMBLE SEAMLESS HUMAN AVATAR RIG
+// 3. ASSEMBLE SEAMLESS HUMAN AVATAR RIG (PRO ROAD POSTURE + REALISTIC FACE)
 // ============================================================================
 
 export function createHumanCyclistAvatar(options: {
@@ -2703,7 +3046,7 @@ export function createHumanCyclistAvatar(options: {
   accentMat: THREE.Material;
   darkAlloyMat: THREE.Material;
   tireMat: THREE.Material;
-  visorMat: THREE.Material;
+  visorMat?: THREE.Material;
 }): HumanAvatarRig {
   const {
     isGhost,
@@ -2714,12 +3057,10 @@ export function createHumanCyclistAvatar(options: {
     accentMat,
     darkAlloyMat,
     tireMat,
-    visorMat,
   } = options;
 
   const avatarGroup = new THREE.Group();
 
-  // Materials tuned for realistic daylight fabric, athletic skin sheen, and gloss helmet clearcoat
   const ghostBodyMat = isGhost
     ? new THREE.MeshStandardMaterial({
         color: 0x38bdf8,
@@ -2785,17 +3126,30 @@ export function createHumanCyclistAvatar(options: {
     : new THREE.MeshPhysicalMaterial({
         map: textures?.headMap ?? null,
         bumpMap: skinBump ?? null,
-        bumpScale: 0.002,
+        bumpScale: 0.0018,
         color: 0xffffff,
-        roughness: 0.48,
+        roughness: 0.46,
         metalness: 0.0,
-        sheen: 0.32,
-        sheenRoughness: 0.68,
-        sheenColor: new THREE.Color(0xffbfa0),
-        clearcoat: 0.08,
-        clearcoatRoughness: 0.56,
+        sheen: 0.34,
+        sheenRoughness: 0.65,
+        sheenColor: new THREE.Color(0xffc0a0),
+        clearcoat: 0.09,
+        clearcoatRoughness: 0.52,
       });
   const headMat: THREE.Material = isGhost ? ghostBodyMat! : headPhysicalMat!;
+
+  const eyePhysicalMat = isGhost
+    ? null
+    : new THREE.MeshPhysicalMaterial({
+        map: textures?.eyeMapMale ?? null,
+        color: 0xffffff,
+        roughness: 0.05,
+        metalness: 0.0,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.03,
+        envMapIntensity: 1.35,
+      });
+  const eyeMat: THREE.Material = isGhost ? ghostBodyMat! : eyePhysicalMat!;
 
   const hairMat = isGhost
     ? ghostBodyMat!
@@ -2832,11 +3186,11 @@ export function createHumanCyclistAvatar(options: {
     : new THREE.MeshPhysicalMaterial({
         map: textures?.helmetMap ?? null,
         color: 0xffffff,
-        roughness: 0.14,
-        metalness: 0.10,
-        clearcoat: 0.98,
-        clearcoatRoughness: 0.07,
-        envMapIntensity: 1.25,
+        roughness: 0.16,
+        metalness: 0.08,
+        clearcoat: 0.96,
+        clearcoatRoughness: 0.08,
+        envMapIntensity: 1.22,
       });
 
   const helmetInnerMat = isGhost
@@ -2864,7 +3218,7 @@ export function createHumanCyclistAvatar(options: {
   const pedalX = 0.105;
 
   // --------------------------------------------------------------------------
-  // A. UNIFIED SKINNED TRUNK (Pelvis -> Lumbar -> Thorax/Shoulders -> Neck)
+  // A. UNIFIED SKINNED TRUNK (37.5° Pro Road Posture)
   // --------------------------------------------------------------------------
   const { geometry: trunkGeo, bonePositions } = createUnifiedSkinnedTrunkGeometry(!isGhost);
   const pelvisBone = new THREE.Bone();
@@ -2872,7 +3226,6 @@ export function createHumanCyclistAvatar(options: {
   const thoraxBone = new THREE.Bone();
   const neckBone = new THREE.Bone();
 
-  // Hierarchical bind pose along the exact curved human spine
   pelvisBone.position.copy(bonePositions[0]);
   lumbarBone.position.subVectors(bonePositions[1], bonePositions[0]);
   thoraxBone.position.subVectors(bonePositions[2], bonePositions[1]);
@@ -2893,23 +3246,38 @@ export function createHumanCyclistAvatar(options: {
   avatarGroup.add(trunkMesh);
 
   // --------------------------------------------------------------------------
-  // B. SCULPTED HUMAN HEAD + MONOCOQUE AERO HELMET + WRAPAROUND SUNGLASSES + PONYTAIL
+  // B. REALISTIC OPEN-FACE HEAD + 3D GLOSSY EYEBALLS + HAIR + VENTED ROAD HELMET
   // --------------------------------------------------------------------------
   const headGroup = new THREE.Group();
-  headGroup.position.set(0, 0.246, -0.534);
+  headGroup.position.set(0, 0.330, -0.392);
   const baseHeadPos = headGroup.position.clone();
-  // Head sits in avatarGroup space and follows trunk + neck motion smoothly
   avatarGroup.add(headGroup);
 
   const cranium = new THREE.Mesh(createRealisticHumanHeadGeometry(), headMat);
-  cranium.position.set(0, -0.010, -0.042);
+  cranium.position.set(0, -0.006, -0.036);
   cranium.updateMorphTargets();
   if (!isGhost) cranium.castShadow = true;
   headGroup.add(cranium);
 
-  // Flowing athletic ponytail emerging cleanly through rear occipital port beneath the Kamm-tail diffuser (Female mode)
+  // Deeply seated glossy 3D almond-profiled eyes tucked cleanly inside orbital sockets (zero bug-eye protrusion!)
+  const eyeGeo = new THREE.SphereGeometry(0.0088, 24, 18);
+  const leftEye = new THREE.Mesh(eyeGeo, eyeMat);
+  leftEye.scale.set(1.05, 0.74, 0.48);
+  leftEye.position.set(-0.0234, 0.0065, -0.0692);
+  cranium.add(leftEye);
+
+  const rightEye = new THREE.Mesh(eyeGeo, eyeMat);
+  rightEye.scale.set(1.05, 0.74, 0.48);
+  rightEye.position.set(0.0234, 0.0065, -0.0692);
+  cranium.add(rightEye);
+
+  // Close-cropped athletic sandy-brown crew-cut hair cap (Male mode)
+  const maleHairGroup = createMaleCrewCutHairGroup(isGhost);
+  cranium.add(maleHairGroup);
+
+  // Flowing aerodynamic cycling ponytail (Female mode)
   const ponytailGroup = createCyclingPonytailGroup(hairMat, hairTieMat, goldRingMat);
-  ponytailGroup.position.set(0, 0.018, 0.076);
+  ponytailGroup.position.set(0, 0.018, 0.056);
   ponytailGroup.visible = false;
   if (!isGhost) {
     ponytailGroup.traverse((obj) => {
@@ -2918,21 +3286,19 @@ export function createHumanCyclistAvatar(options: {
   }
   headGroup.add(ponytailGroup);
 
-  // Current WorldTour Pro Aero-TT Helmet Assembly (wide Kamm-tail diffuser, sculpted ear fairings,
-  // flush panoramic magnetic visor, NACA front intake splitter vanes, occipital fit dial, & aero Y-straps)
-  const proHelmetGroup = createProAeroHelmetGroup({
+  // Sleek Modern Vented Pro Road Helmet (open face, exposed ears, NO TT tail, NO dark visor)
+  const roadHelmetGroup = createProRoadHelmetGroup({
     isGhost,
     helmetMat,
     helmetInnerMat,
     matteCarbonMat,
     darkAlloyMat,
     accentMat,
-    visorMat,
   });
-  headGroup.add(proHelmetGroup);
+  headGroup.add(roadHelmetGroup);
 
   // --------------------------------------------------------------------------
-  // C. TWO SEAMLESS CONTINUOUS SKINNED ARMS + ERGONOMIC GLOVED HANDS
+  // C. TWO SEAMLESS CONTINUOUS SKINNED ARMS + ERGONOMIC ROAD-HOOD GRIPPING HANDS
   // --------------------------------------------------------------------------
   const buildArm = (side: 1 | -1): SkinnedArmRig => {
     const armGeo = createContinuousSkinnedArmGeometry(side);
@@ -2940,7 +3306,6 @@ export function createHumanCyclistAvatar(options: {
     const forearmBone = new THREE.Bone();
     const handBone = new THREE.Bone();
 
-    // Sibling bind pose along -Y (eliminates any non-uniform parent-scale shear!)
     upperBone.position.set(0, 0, 0);
     forearmBone.position.set(0, -BASE_UPPER_ARM_LEN, 0);
     handBone.position.set(0, -(BASE_UPPER_ARM_LEN + BASE_FOREARM_LEN), 0);
@@ -2974,7 +3339,6 @@ export function createHumanCyclistAvatar(options: {
     const thighBone = new THREE.Bone();
     const shinBone = new THREE.Bone();
 
-    // Sibling bind pose: thighBone at (0,0,0), shinBone at (0,-BASE_THIGH_LEN,0)
     thighBone.position.set(0, 0, 0);
     shinBone.position.set(0, -BASE_THIGH_LEN, 0);
 
@@ -2986,7 +3350,6 @@ export function createHumanCyclistAvatar(options: {
     legMesh.bind(new THREE.Skeleton([thighBone, shinBone]));
     avatarGroup.add(legMesh);
 
-    // Streamlined sculpted pro carbon road/TT racing shoe
     const footGroup = new THREE.Group();
     avatarGroup.add(footGroup);
 
@@ -2999,7 +3362,6 @@ export function createHumanCyclistAvatar(options: {
 
     footGroup.add(new THREE.Mesh(heelCupGeo, matteCarbonMat));
 
-    // Low-cut padded ankle collar hugging white aero sock cleanly
     const collar = new THREE.Mesh(new THREE.TorusGeometry(0.030, 0.0075, 8, 18), helmetInnerMat);
     collar.rotation.x = Math.PI * 0.44;
     collar.scale.set(0.94, 1.16, 1.0);
@@ -3061,9 +3423,15 @@ export function createHumanCyclistAvatar(options: {
     neckBone,
     headGroup,
     headMesh: cranium,
+    leftEye,
+    rightEye,
     headMat: headPhysicalMat,
+    eyeMat: eyePhysicalMat,
     headMapMale: textures?.headMap,
     headMapFemale: textures?.headMapFemale,
+    eyeMapMale: textures?.eyeMapMale,
+    eyeMapFemale: textures?.eyeMapFemale,
+    maleHairGroup,
     ponytailGroup,
     baseHeadPos,
     arms,
@@ -3071,20 +3439,98 @@ export function createHumanCyclistAvatar(options: {
     rightLeg,
     torsoWidth: 1.0,
     torsoDepth: 1.0,
-    shoulderHalfWidth: 0.148,
+    shoulderHalfWidth: 0.162,
     femaleMix: 0,
+    buildMorph: 0,
     currentSex: 'male',
     hScale: 1.0,
+    upperArmLen: BASE_UPPER_ARM_LEN,
+    forearmLen: BASE_FOREARM_LEN,
+    armGirth: 1.0,
     torsoY: hipY + 0.03,
     torsoZ: hipZ - 0.01,
+    hoodOffsetY: 0,
+    hoodOffsetZ: 0,
     breathPhase: 0,
     smoothTuck: 0,
   };
 }
 
 // ============================================================================
-// 4. LIVE ANTHROPOMETRY & ZERO-ALLOCATION SKINNED BIOMECHANICS
+// 4. REALISTIC BMI + SEX ANTHROPOMETRY & 2-BONE ANALYTICAL ROAD-BIKE IK
 // ============================================================================
+
+/**
+ * Analytical 2-bone arm IK keeping hands planted squarely on the road bike STI brake hoods
+ * while elbows bend naturally outward & slightly downward (~140° pro cycling flexion).
+ * Zero per-frame allocations (reuses _tmpVecA..E & _tmpDir).
+ */
+function solveSkinnedRoadArmIK(
+  arm: SkinnedArmRig,
+  shoulderPos: THREE.Vector3,
+  wristTarget: THREE.Vector3,
+  handTipTarget: THREE.Vector3,
+  upperArmLen: number,
+  forearmLen: number,
+  armGirth: number
+): void {
+  const s = arm.side;
+
+  // Vector from shoulder to wrist
+  _tmpDir.subVectors(wristTarget, shoulderPos);
+  const rawDist = _tmpDir.length();
+  const maxReach = (upperArmLen + forearmLen) * 0.992;
+  const minReach = Math.abs(upperArmLen - forearmLen) + 0.04;
+  const dist = Math.max(minReach, Math.min(maxReach, rawDist));
+
+  // Unit axis from shoulder toward wrist
+  _tmpVecE.copy(_tmpDir).divideScalar(Math.max(0.0001, rawDist));
+
+  // Preferred elbow bend pole: downward (-Y), slightly rearward (+Z), gently outward (s * +X)
+  _tmpVecD.set(s * 0.24, -0.92, 0.31);
+  // Orthogonalize pole against shoulder->wrist axis
+  const proj = _tmpVecD.dot(_tmpVecE);
+  _tmpVecD.addScaledVector(_tmpVecE, -proj);
+  if (_tmpVecD.lengthSq() < 1e-6) {
+    _tmpVecD.set(s * 0.3, -1, 0).normalize();
+  } else {
+    _tmpVecD.normalize();
+  }
+
+  // Law of cosines for analytical elbow position
+  const a = (upperArmLen * upperArmLen - forearmLen * forearmLen + dist * dist) / (2 * dist);
+  const h = Math.sqrt(Math.max(0, upperArmLen * upperArmLen - a * a));
+
+  // Elbow world position stored in _tmpVecB
+  _tmpVecB
+    .copy(shoulderPos)
+    .addScaledVector(_tmpVecE, a)
+    .addScaledVector(_tmpVecD, h);
+
+  // 1. Upper arm bone (shoulder -> elbow)
+  _tmpDir.subVectors(_tmpVecB, shoulderPos);
+  const actualUpper = Math.max(0.05, _tmpDir.length());
+  _tmpDir.divideScalar(actualUpper);
+  arm.upperBone.position.copy(shoulderPos);
+  arm.upperBone.quaternion.setFromUnitVectors(_downAxis, _tmpDir);
+  arm.upperBone.scale.set(armGirth, actualUpper / BASE_UPPER_ARM_LEN, armGirth);
+
+  // 2. Forearm bone (elbow -> wrist)
+  _tmpDir.subVectors(wristTarget, _tmpVecB);
+  const actualFore = Math.max(0.05, _tmpDir.length());
+  _tmpDir.divideScalar(actualFore);
+  arm.forearmBone.position.copy(_tmpVecB);
+  arm.forearmBone.quaternion.setFromUnitVectors(_downAxis, _tmpDir);
+  arm.forearmBone.scale.set(armGirth * 0.96, actualFore / BASE_FOREARM_LEN, armGirth * 0.96);
+
+  // 3. Hand bone (wrist -> brake hood grip tip)
+  _tmpDir.subVectors(handTipTarget, wristTarget);
+  const actualHand = Math.max(0.03, _tmpDir.length());
+  _tmpDir.divideScalar(actualHand);
+  arm.handBone.position.copy(wristTarget);
+  arm.handBone.quaternion.setFromUnitVectors(_downAxis, _tmpDir);
+  arm.handBone.scale.set(armGirth * 0.92, (actualHand * 1.18) / BASE_HAND_LEN, armGirth * 0.92);
+}
 
 export function applyAvatarAnthropometry(
   avatar: HumanAvatarRig,
@@ -3093,7 +3539,7 @@ export function applyAvatarAnthropometry(
   weightKg: number,
   riderSex: AvatarSex = 'male',
   femaleMixOverride?: number
-): { saddleY: number; saddleZ: number } {
+): { saddleY: number; saddleZ: number; cockpitOffsetY: number; cockpitOffsetZ: number } {
   const safeH = Math.max(140, Math.min(215, heightCm || 176));
   const safeW = Math.max(40, Math.min(155, weightKg || 74));
 
@@ -3106,15 +3552,34 @@ export function applyAvatarAnthropometry(
   avatar.femaleMix = targetMix;
   avatar.currentSex = targetMix >= 0.5 ? 'female' : 'male';
 
-  // Drive trunk & facial morph targets smoothly (0 = Male, 1 = Female)
-  if (avatar.trunkMesh.morphTargetInfluences && avatar.trunkMesh.morphTargetInfluences.length > 0) {
-    avatar.trunkMesh.morphTargetInfluences[0] = targetMix;
+  // True allometric height + BMI anthropometry
+  const hScale = Math.max(0.80, Math.min(1.22, safeH / 176));
+  const heightM = safeH / 100;
+  const bmi = safeW / (heightM * heightM);
+  const refBmi = 23.4 - 2.2 * targetMix; // athletic reference BMI: 23.4 M, 21.2 F
+  const buildMorph = Math.max(-0.55, Math.min(1.0, (bmi - refBmi) / 8.5));
+  const girthScale = Math.max(0.76, Math.min(1.42, Math.sqrt(bmi / refBmi)));
+  avatar.buildMorph = buildMorph;
+
+  // Drive dual relative morph targets smoothly: [0] = Sex morphology, [1] = BMI build fullness
+  if (avatar.trunkMesh.morphTargetInfluences) {
+    if (avatar.trunkMesh.morphTargetInfluences.length > 0) {
+      avatar.trunkMesh.morphTargetInfluences[0] = targetMix;
+    }
+    if (avatar.trunkMesh.morphTargetInfluences.length > 1) {
+      avatar.trunkMesh.morphTargetInfluences[1] = buildMorph;
+    }
   }
-  if (avatar.headMesh.morphTargetInfluences && avatar.headMesh.morphTargetInfluences.length > 0) {
-    avatar.headMesh.morphTargetInfluences[0] = targetMix;
+  if (avatar.headMesh.morphTargetInfluences) {
+    if (avatar.headMesh.morphTargetInfluences.length > 0) {
+      avatar.headMesh.morphTargetInfluences[0] = targetMix;
+    }
+    if (avatar.headMesh.morphTargetInfluences.length > 1) {
+      avatar.headMesh.morphTargetInfluences[1] = buildMorph * 0.78;
+    }
   }
 
-  // Swap sex-specific facial/hairline skin map cleanly when crossing midpoint
+  // Swap sex-specific realistic face portrait & eye iris maps cleanly at midpoint
   if (avatar.headMat && avatar.headMapMale && avatar.headMapFemale) {
     const desiredMap = targetMix >= 0.5 ? avatar.headMapFemale : avatar.headMapMale;
     if (avatar.headMat.map !== desiredMap) {
@@ -3122,33 +3587,51 @@ export function applyAvatarAnthropometry(
       avatar.headMat.needsUpdate = true;
     }
   }
+  if (avatar.eyeMat && avatar.eyeMapMale && avatar.eyeMapFemale) {
+    const desiredEye = targetMix >= 0.5 ? avatar.eyeMapFemale : avatar.eyeMapMale;
+    if (avatar.eyeMat.map !== desiredEye) {
+      avatar.eyeMat.map = desiredEye;
+      avatar.eyeMat.needsUpdate = true;
+    }
+  }
+  if (avatar.leftEye && avatar.rightEye) {
+    const eyeHalfX = 0.0234 * (1 - 0.048 * targetMix + 0.025 * buildMorph);
+    const eyePosY = 0.0065 * (1 - 0.03 * targetMix);
+    const eyePosZ = -0.0692 + 0.0014 * targetMix - 0.0009 * buildMorph;
+    avatar.leftEye.position.set(-eyeHalfX, eyePosY, eyePosZ);
+    avatar.rightEye.position.set(eyeHalfX, eyePosY, eyePosZ);
+  }
 
-  // Show & smoothly scale aerodynamic ponytail in Female mode
+  // Male crew-cut hair vs Female flowing ponytail
+  avatar.maleHairGroup.visible = targetMix < 0.5;
   avatar.ponytailGroup.visible = targetMix > 0.04;
   if (avatar.ponytailGroup.visible) {
     const pScale = 0.35 + 0.65 * targetMix;
     avatar.ponytailGroup.scale.set(pScale, pScale, pScale);
   }
 
-  const hScale = Math.max(0.80, Math.min(1.22, safeH / 176));
-  const girthScale = Math.max(0.76, Math.min(1.42, Math.sqrt(safeW / (74 * hScale))));
-
-  const torsoWidth = 1 + (girthScale - 1) * 1.10;
-  const torsoDepth = 1 + (girthScale - 1) * 1.15;
-  const thighGirth = (1 + (girthScale - 1) * 1.04) * (1 - 0.02 * targetMix);
-  const calfGirth = (1 + (girthScale - 1) * 0.80) * (1 - 0.09 * targetMix);
-  const armGirth = (1 + (girthScale - 1) * 0.84) * (1 - 0.13 * targetMix);
+  // Cross-sectional allometric scaling (balanced with buildMorph for true human proportions across 40..155 kg)
+  const torsoWidth = hScale * (1 + (girthScale - 1) * 0.42);
+  const torsoDepth = hScale * (1 + (girthScale - 1) * 0.40);
+  const thighGirth = hScale * (1 + (girthScale - 1) * 1.04) * (1 + 0.015 * targetMix);
+  const calfGirth = hScale * (1 + (girthScale - 1) * 0.82) * (1 - 0.09 * targetMix);
+  const armGirth = hScale * (1 + (girthScale - 1) * 0.90) * (1 - 0.13 * targetMix);
   const headScale =
-    Math.max(0.88, Math.min(1.16, 1 + (hScale - 1) * 0.35 + (girthScale - 1) * 0.14)) *
+    Math.max(0.88, Math.min(1.14, 1 + (hScale - 1) * 0.34 + (girthScale - 1) * 0.09)) *
+    1.01 *
     (1 - 0.045 * targetMix);
-  const shoeScale = Math.max(0.84, Math.min(1.18, hScale)) * (1 - 0.045 * targetMix);
+  const shoeScale = Math.max(0.84, Math.min(1.18, hScale)) * (1 - 0.05 * targetMix);
   const shoeWidthScale = shoeScale * (1 + (girthScale - 1) * 0.18) * (1 - 0.06 * targetMix);
 
-  // Pull arm shoulder socket cleanly inward to match narrower female shoulder yoke (zero Broadcast seam!)
-  const shoulderHalfWidth = 0.148 - 0.022 * targetMix;
+  // Exact glenohumeral shoulder socket half-width in trunk local space (flush with sculpted shoulder girdle!)
+  const shoulderHalfWidth = 0.158 - 0.025 * targetMix + buildMorph * 0.019;
 
+  // Allometric limb lengths proportional to stature
   const thighLen = BASE_THIGH_LEN * hScale;
   const shinLen = BASE_SHIN_LEN * hScale;
+  const upperArmLen = BASE_UPPER_ARM_LEN * hScale;
+  const forearmLen = BASE_FOREARM_LEN * hScale;
+
   const saddleReachFromBB = Math.max(0.56, Math.min(0.92, 0.815 * hScale - 0.086));
   const seatTubeDirY = 0.97507;
   const seatTubeDirZ = 0.22191;
@@ -3162,69 +3645,66 @@ export function applyAvatarAnthropometry(
   const torsoY = hipY + 0.03 * hScale;
   const torsoZ = hipZ - 0.01;
 
+  // Dynamic road bike cockpit reach/stack adjustment so short & tall riders both fit ergonomically
+  const cockpitOffsetY = Math.max(-0.045, Math.min(0.055, (hScale - 1) * 0.14));
+  const cockpitOffsetZ = Math.max(-0.065, Math.min(0.055, -(hScale - 1) * 0.18));
+
   avatar.torsoWidth = torsoWidth;
   avatar.torsoDepth = torsoDepth;
   avatar.shoulderHalfWidth = shoulderHalfWidth;
   avatar.hScale = hScale;
+  avatar.upperArmLen = upperArmLen;
+  avatar.forearmLen = forearmLen;
+  avatar.armGirth = armGirth;
   avatar.torsoY = torsoY;
   avatar.torsoZ = torsoZ;
+  avatar.hoodOffsetY = cockpitOffsetY;
+  avatar.hoodOffsetZ = cockpitOffsetZ;
 
-  // Position & scale unified continuous skinned trunk
+  // Uniform Y & Z stature scaling preserves exact natural road spine angle across every height & weight!
   avatar.trunkMesh.position.set(0, torsoY, torsoZ);
-  avatar.trunkMesh.scale.set(torsoWidth, torsoDepth, hScale);
+  avatar.trunkMesh.scale.set(torsoWidth, hScale, hScale);
 
-  // Position head cleanly at top of the unified skinned neck (world space inside avatarGroup)
+  // Position oval head cleanly atop the C2-smooth cervical neck
   avatar.baseHeadPos.set(
     0,
-    torsoY + 0.258 * torsoDepth,
-    torsoZ - 0.532 * hScale
+    torsoY + 0.330 * hScale,
+    torsoZ - 0.392 * hScale
   );
   avatar.headGroup.position.copy(avatar.baseHeadPos);
   avatar.headGroup.scale.setScalar(headScale);
 
-  // Lock both continuous skinned arms seamlessly from shoulder sockets -> aero elbow cups -> grip tips
+  // Solve 2-bone analytical arm IK from exact glenohumeral socket onto the slammed pro STI brake hoods
   for (const arm of avatar.arms) {
     const s = arm.side;
-    // Shoulder socket tucked smoothly inside trunk's obsidian raglan yoke (adapts to Male/Female breadth!)
     _tmpVecA.set(
       s * shoulderHalfWidth * torsoWidth,
-      torsoY + 0.204 * torsoDepth,
-      torsoZ - 0.422 * hScale
+      torsoY + 0.204 * hScale,
+      torsoZ - 0.273 * hScale
     );
-    // Aero elbow cup pad (exact bike cockpit position)
-    _tmpVecB.set(s * 0.105, 0.992, -0.495);
-    // Aero bar grip tip (exact bike cockpit position)
-    _tmpVecC.set(s * 0.080, 1.022, -0.810);
-    // Wrist 84% of the way along forearm
-    _tmpVecD.lerpVectors(_tmpVecB, _tmpVecC, 0.84);
-
-    // 1. Upper arm bone (shoulder -> elbow)
-    _tmpDir.subVectors(_tmpVecB, _tmpVecA);
-    const upperLen = Math.max(0.05, _tmpDir.length());
-    _tmpDir.divideScalar(upperLen);
-    arm.upperBone.position.copy(_tmpVecA);
-    arm.upperBone.quaternion.setFromUnitVectors(_downAxis, _tmpDir);
-    arm.upperBone.scale.set(armGirth, upperLen / BASE_UPPER_ARM_LEN, armGirth);
-
-    // 2. Forearm bone (elbow -> wrist)
-    _tmpDir.subVectors(_tmpVecD, _tmpVecB);
-    const foreLen = Math.max(0.05, _tmpDir.length());
-    _tmpDir.divideScalar(foreLen);
-    arm.forearmBone.position.copy(_tmpVecB);
-    arm.forearmBone.quaternion.setFromUnitVectors(_downAxis, _tmpDir);
-    arm.forearmBone.scale.set(armGirth, foreLen / BASE_FOREARM_LEN, armGirth);
-
-    // 3. Hand bone (wrist -> bar grip tip)
-    _tmpDir.subVectors(_tmpVecC, _tmpVecD);
-    const handLen = Math.max(0.03, _tmpDir.length());
-    _tmpDir.divideScalar(handLen);
-    arm.handBone.position.copy(_tmpVecD);
-    arm.handBone.quaternion.setFromUnitVectors(_downAxis, _tmpDir);
-    arm.handBone.scale.set(armGirth * 0.95, (handLen * 1.35) / BASE_HAND_LEN, armGirth * 0.95);
+    _wristTarget.set(
+      s * 0.192,
+      0.896 + cockpitOffsetY,
+      -0.502 + cockpitOffsetZ
+    );
+    _handTipTarget.set(
+      s * 0.193,
+      0.922 + cockpitOffsetY,
+      -0.578 + cockpitOffsetZ
+    );
+    solveSkinnedRoadArmIK(
+      arm,
+      _tmpVecA,
+      _wristTarget,
+      _handTipTarget,
+      upperArmLen,
+      forearmLen,
+      armGirth
+    );
   }
 
-  // Update both continuous skinned legs (tucked hip stance inside wide watertight pelvis)
-  const hipHalfWidth = (0.096 + 0.004 * targetMix) * (1 + (torsoWidth - 1) * 0.28);
+  // Update both continuous skinned legs (sex-specific hip breadth + allometric limb girth)
+  const hipHalfWidth = (0.095 + 0.008 * targetMix) * (1 + (girthScale - 1) * 0.28) * Math.pow(hScale, 0.55);
   for (const leg of [avatar.leftLeg, avatar.rightLeg]) {
     leg.hipPos.set(leg.side * hipHalfWidth, hipY, hipZ);
     leg.thighLen = thighLen;
@@ -3236,7 +3716,7 @@ export function applyAvatarAnthropometry(
     leg.footGroup.scale.set(shoeWidthScale, shoeScale, shoeScale);
   }
 
-  return { saddleY, saddleZ };
+  return { saddleY, saddleZ, cockpitOffsetY, cockpitOffsetZ };
 }
 
 function solveSkinnedLegIK(
@@ -3253,12 +3733,12 @@ function solveSkinnedLegIK(
   const cleatY = pedalY + 0.012;
   const cleatZ = pedalZ;
 
-  // Natural two-harmonic cycling ankling curve
-  const anklingAmp = 0.92 + effortNorm * 0.34;
+  // Smooth natural cycling ankling curve
+  const anklingAmp = 0.88 + effortNorm * 0.26;
   const footPitch =
     -0.105 -
-    0.145 * anklingAmp * Math.sin(phaseAngle - 0.24) +
-    0.032 * Math.cos(phaseAngle * 2);
+    0.135 * anklingAmp * Math.sin(phaseAngle - 0.24) +
+    0.028 * Math.cos(phaseAngle * 2);
   leg.footGroup.position.set(pedalX, cleatY, cleatZ);
   leg.footGroup.rotation.set(footPitch, 0, 0);
 
@@ -3270,8 +3750,9 @@ function solveSkinnedLegIK(
   const ankleY = cleatY + localAnkleY * cosF - localAnkleZ * sinF;
   const ankleZ = cleatZ + localAnkleY * sinF + localAnkleZ * cosF;
 
+  // Subtle locked-in seated hip micro-bounce (minimal rocking!)
   const hipX = leg.hipPos.x;
-  const hipY = leg.hipPos.y + Math.cos(phaseAngle) * (0.004 + effortNorm * 0.0025);
+  const hipY = leg.hipPos.y + Math.cos(phaseAngle) * (0.0018 + effortNorm * 0.0012);
   const hipZ = leg.hipPos.z;
 
   const dy = ankleY - hipY;
@@ -3290,12 +3771,10 @@ function solveSkinnedLegIK(
   const a = (leg.thighLen * leg.thighLen - leg.shinLen * leg.shinLen + dist * dist) / (2 * dist);
   const h = Math.sqrt(Math.max(0, leg.thighLen * leg.thighLen - a * a));
 
-  // Subtle natural knee tracking
-  const kneeX = hipX - leg.side * (0.003 + 0.0065 * Math.cos(phaseAngle));
+  const kneeX = hipX - leg.side * (0.0025 + 0.0045 * Math.cos(phaseAngle));
   const kneeY = hipY + a * uy + h * py;
   const kneeZ = hipZ + a * uz + h * pz;
 
-  // Drive sibling thighBone & shinBone directly (zero parent-child scale shear, seamless organic knee bend!)
   leg.thighBone.position.set(hipX, hipY, hipZ);
   _tmpDir.set(kneeX - hipX, kneeY - hipY, kneeZ - hipZ).normalize();
   leg.thighBone.quaternion.setFromUnitVectors(_downAxis, _tmpDir);
@@ -3306,6 +3785,10 @@ function solveSkinnedLegIK(
   leg.shinBone.quaternion.setFromUnitVectors(_downAxis, _tmpDir);
   leg.shinBone.scale.set(leg.calfGirth, leg.hScale, leg.calfGirth);
 }
+
+// Reusable per-frame wrist/hand target vectors (zero allocations)
+const _wristTarget = new THREE.Vector3();
+const _handTipTarget = new THREE.Vector3();
 
 export function updateAvatarBiomechanics(
   avatar: HumanAvatarRig,
@@ -3326,89 +3809,99 @@ export function updateAvatarBiomechanics(
   solveSkinnedLegIK(avatar.rightLeg, crankCenter, crankRadius, crankAngle, effortNorm);
   solveSkinnedLegIK(avatar.leftLeg, crankCenter, crankRadius, crankAngle + Math.PI, effortNorm);
 
-  // 2. Wattage-scaled thoracic breathing (18 bpm easy -> ~44 bpm max TT effort)
-  const breathHz = 0.30 + Math.min(1, effortNorm) * 0.44;
+  // 2. Smooth wattage-scaled thoracic breathing
+  const breathHz = 0.28 + Math.min(1, effortNorm) * 0.40;
   avatar.breathPhase = (avatar.breathPhase + breathHz * Math.PI * 2 * dt) % (Math.PI * 2);
   const breathWave = Math.sin(avatar.breathPhase);
-  const breathAmp = 0.35 + Math.min(1, effortNorm) * 0.65;
+  const breathAmp = 0.30 + Math.min(1, effortNorm) * 0.55;
 
-  // 3. Dynamic aero head-tuck (fast flats/descents) vs. climb-scanning posture
-  const speedTuck = Math.max(0, Math.min(1, (speedMps - 8.5) / 6.5));
+  // 3. Subtle speed crouch vs climb posture shift
+  const speedTuck = Math.max(0, Math.min(1, (speedMps - 9.0) / 7.0));
   const climbLift = Math.max(0, Math.min(1, (gradePct - 2.0) / 5.5));
-  const targetTuck = speedTuck * 0.85 + Math.min(1, effortNorm) * 0.25 - climbLift * 1.15;
-  avatar.smoothTuck += (targetTuck - avatar.smoothTuck) * Math.min(1, dt * 3.5);
+  const targetTuck = speedTuck * 0.65 + Math.min(1, effortNorm) * 0.18 - climbLift * 0.90;
+  avatar.smoothTuck += (targetTuck - avatar.smoothTuck) * Math.min(1, dt * 3.0);
 
-  const swayAmp = 0.015 + Math.min(1, effortNorm) * 0.014;
-  const spineHeave = breathWave * 0.012 * breathAmp;
-  const climbTorsoOpen = Math.max(0, -avatar.smoothTuck) * 0.026;
+  // Refined, subtle pro pedaling stability (greatly reduced rocking/sway!)
+  const swayAmp = 0.0055 + Math.min(1, effortNorm) * 0.0052;
+  const spineHeave = breathWave * 0.007 * breathAmp;
+  const climbTorsoOpen = Math.max(0, -avatar.smoothTuck) * 0.018;
 
-  // Organic multi-bone spine deformation (pelvis settles while lumbar/thorax breathe & counter-sway)
   const pedalingSway = Math.sin(crankAngle) * swayAmp;
-  avatar.pelvisBone.rotation.set(0, 0, pedalingSway * 0.35);
+  avatar.pelvisBone.rotation.set(0, 0, pedalingSway * 0.22);
 
   avatar.lumbarBone.rotation.set(
-    Math.sin(crankAngle * 2) * 0.008 + spineHeave * 0.7 + climbTorsoOpen * 0.6,
+    Math.sin(crankAngle * 2) * 0.0028 + spineHeave * 0.55 + climbTorsoOpen * 0.5,
     0,
-    pedalingSway * 0.55
+    pedalingSway * 0.32
   );
 
-  // Subtle ribcage expansion on thoraxBone
-  avatar.thoraxBone.rotation.set(spineHeave * 0.5 + climbTorsoOpen * 0.4, 0, -pedalingSway * 0.25);
+  avatar.thoraxBone.rotation.set(spineHeave * 0.4 + climbTorsoOpen * 0.35, 0, -pedalingSway * 0.18);
   avatar.thoraxBone.scale.set(
-    1 + breathWave * 0.018 * breathAmp,
-    1 + breathWave * 0.030 * breathAmp,
+    1 + breathWave * 0.012 * breathAmp,
+    1 + breathWave * 0.020 * breathAmp,
     1
   );
 
-  // Neck bone smoothly flexes for aero tuck / climb scan
-  avatar.neckBone.rotation.set(-avatar.smoothTuck * 0.085, 0, -pedalingSway * 0.45);
+  avatar.neckBone.rotation.set(-avatar.smoothTuck * 0.055, 0, -pedalingSway * 0.25);
 
-  // Dynamically keep both upper-arm shoulder sockets locked to swaying/breathing thorax while elbows stay planted on aero pads!
-  const shoulderBreathX = 1 + breathWave * 0.012 * breathAmp;
+  // 4. Live 2-bone analytical arm IK keeping hands locked firmly to road STI brake hoods
+  const shoulderBreathX = 1 + breathWave * 0.008 * breathAmp;
   for (const arm of avatar.arms) {
     const s = arm.side;
-    const armGirth = arm.upperBone.scale.x;
     _tmpVecA.set(
-      s * avatar.shoulderHalfWidth * avatar.torsoWidth * shoulderBreathX - pedalingSway * 0.032,
-      avatar.torsoY + 0.204 * avatar.torsoDepth + spineHeave * 0.12 + climbTorsoOpen * 0.18 + s * pedalingSway * 0.11,
-      avatar.torsoZ - 0.422 * avatar.hScale
+      s * avatar.shoulderHalfWidth * avatar.torsoWidth * shoulderBreathX - pedalingSway * 0.012,
+      avatar.torsoY + 0.204 * avatar.hScale + spineHeave * 0.07 + climbTorsoOpen * 0.10 + s * pedalingSway * 0.036,
+      avatar.torsoZ - 0.273 * avatar.hScale
     );
-    _tmpVecB.set(s * 0.105, 0.992, -0.495);
-    _tmpDir.subVectors(_tmpVecB, _tmpVecA);
-    const upperLen = Math.max(0.05, _tmpDir.length());
-    _tmpDir.divideScalar(upperLen);
-    arm.upperBone.position.copy(_tmpVecA);
-    arm.upperBone.quaternion.setFromUnitVectors(_downAxis, _tmpDir);
-    arm.upperBone.scale.set(armGirth, upperLen / BASE_UPPER_ARM_LEN, armGirth);
+    _wristTarget.set(
+      s * 0.192,
+      0.896 + avatar.hoodOffsetY,
+      -0.502 + avatar.hoodOffsetZ
+    );
+    _handTipTarget.set(
+      s * 0.193,
+      0.922 + avatar.hoodOffsetY,
+      -0.578 + avatar.hoodOffsetZ
+    );
+    solveSkinnedRoadArmIK(
+      arm,
+      _tmpVecA,
+      _wristTarget,
+      _handTipTarget,
+      avatar.upperArmLen,
+      avatar.forearmLen,
+      avatar.armGirth
+    );
   }
 
-  // Head follows neck seamlessly with subtle natural micro-gaze
-  const headDropY = Math.max(-0.022, Math.min(0.022, -avatar.smoothTuck * 0.020 + climbTorsoOpen * 0.25));
-  const headShiftZ = Math.max(-0.012, Math.min(0.012, -avatar.smoothTuck * 0.010));
+  // 5. Calm, steady pro head gaze (subtle breathing & micro-scan, virtually zero bob/rock)
+  const headDropY = Math.max(-0.016, Math.min(0.016, -avatar.smoothTuck * 0.014 + climbTorsoOpen * 0.18));
+  const headShiftZ = Math.max(-0.009, Math.min(0.009, -avatar.smoothTuck * 0.007));
   avatar.headGroup.position.set(
-    avatar.baseHeadPos.x - pedalingSway * 0.04,
-    avatar.baseHeadPos.y + headDropY + spineHeave * 0.14,
+    avatar.baseHeadPos.x - pedalingSway * 0.018,
+    avatar.baseHeadPos.y + headDropY + spineHeave * 0.08,
     avatar.baseHeadPos.z + headShiftZ
   );
   _tmpEuler.set(
-    -avatar.smoothTuck * 0.075 - spineHeave * 0.55,
-    Math.sin(elapsedSec * 0.48) * 0.026,
-    -pedalingSway * 0.75,
+    0.04 - avatar.smoothTuck * 0.055 - spineHeave * 0.35,
+    Math.sin(elapsedSec * 0.42) * 0.022,
+    -pedalingSway * 0.25,
     'YXZ'
   );
   _tmpQuat.setFromEuler(_tmpEuler);
   avatar.headGroup.quaternion.copy(_tmpQuat);
 
-  // Live aerodynamic wind-flutter & pedaling sway on female cycling ponytail (zero allocations)
+  // Live aerodynamic wind-flutter on female cycling ponytail
   if (avatar.ponytailGroup.visible) {
     const windNorm = Math.max(0, Math.min(1.4, speedMps / 12.0));
     const windLift = 0.04 + windNorm * 0.14;
     const flutterPitch = Math.sin(elapsedSec * (9.5 + windNorm * 9.0)) * (0.018 + windNorm * 0.032);
     const flutterYaw =
       Math.sin(elapsedSec * (7.2 + windNorm * 7.5) + 0.8) * (0.028 + windNorm * 0.046) -
-      pedalingSway * 2.8;
-    avatar.ponytailGroup.rotation.set(windLift + flutterPitch, flutterYaw, -pedalingSway * 1.4);
+      pedalingSway * 1.6;
+    avatar.ponytailGroup.rotation.set(windLift + flutterPitch, flutterYaw, -pedalingSway * 0.9);
   }
 
   void _tmpQuatB;
 }
+

@@ -74,6 +74,7 @@ const ROUTE_PANORAMA_URLS: Record<RouteEnvironmentId, string> = {
 interface CyclistRig {
   root: THREE.Group;
   bikeTiltGroup: THREE.Group;
+  cockpitGroup: THREE.Group;
   riderBodyGroup: THREE.Group;
   frontWheel: THREE.Group;
   rearWheel: THREE.Group;
@@ -339,12 +340,14 @@ function terrainElevation(
   return -0.05 + vergeSwale + undulation * 0.6 + hillside;
 }
 
-/** Merge multiple BufferGeometries into one instanced draw call */
+/** Merge multiple BufferGeometries into one instanced draw call (preserving optional vertex colors for baked AO) */
 function mergeSimpleGeometries(geometries: THREE.BufferGeometry[]): THREE.BufferGeometry {
   let totalVerts = 0;
+  let hasColor = false;
   const prepared = geometries.map((g) => {
     const ni = g.index ? g.toNonIndexed() : g;
     if (!ni.attributes.normal) ni.computeVertexNormals();
+    if (ni.attributes.color) hasColor = true;
     totalVerts += ni.attributes.position.count;
     return ni;
   });
@@ -352,6 +355,7 @@ function mergeSimpleGeometries(geometries: THREE.BufferGeometry[]): THREE.Buffer
   const positions = new Float32Array(totalVerts * 3);
   const normals = new Float32Array(totalVerts * 3);
   const uvs = new Float32Array(totalVerts * 2);
+  const colors = hasColor ? new Float32Array(totalVerts * 3) : null;
 
   let offset = 0;
   for (let i = 0; i < prepared.length; i++) {
@@ -362,6 +366,13 @@ function mergeSimpleGeometries(geometries: THREE.BufferGeometry[]): THREE.Buffer
     if (g.attributes.uv) {
       uvs.set(g.attributes.uv.array as Float32Array, offset * 2);
     }
+    if (colors) {
+      if (g.attributes.color) {
+        colors.set(g.attributes.color.array as Float32Array, offset * 3);
+      } else {
+        colors.fill(1, offset * 3, (offset + count) * 3);
+      }
+    }
     offset += count;
     if (g !== geometries[i]) g.dispose();
   }
@@ -371,6 +382,9 @@ function mergeSimpleGeometries(geometries: THREE.BufferGeometry[]): THREE.Buffer
   merged.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
   merged.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  if (colors) {
+    merged.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  }
   return merged;
 }
 
@@ -915,45 +929,52 @@ function createConiferBoughTexture(maxAniso: number): {
     targetCtx.lineWidth = 8;
     targetCtx.beginPath();
     targetCtx.moveTo(cx, cy);
-    targetCtx.lineTo(cx, size * 0.11);
+    targetCtx.lineTo(cx, size * 0.08);
     targetCtx.stroke();
 
-    const branches = 24;
+    // Fine multi-order feathery spruce/fir bough: distinct staggered lateral shoots with airy light gaps
+    const branches = 26;
     for (let b = 0; b < branches; b++) {
       const t = b / (branches - 1);
-      const yBase = cy - t * (size * 0.74);
-      const span = (1.0 - t * 0.78) * (size * 0.44);
+      const yBase = cy - t * (size * 0.78);
+      // Organic irregular shoot lengths so edges are deeply feathered instead of a rigid triangle
+      const spanEnv = Math.pow(1.0 - t * 0.80, 0.88) * (size * 0.44);
 
       for (const side of [-1, 1]) {
-        const endX = cx + side * span * (0.82 + seededRand(b * 7 + side) * 0.25);
-        const endY = yBase - span * 0.20 + (1 - t) * 28;
+        const irregular = 0.62 + seededRand(b * 13.7 + side * 5.3) * 0.52;
+        const span = spanEnv * irregular;
+        const endX = cx + side * span;
+        const endY = yBase - span * (0.24 + t * 0.18) + (1 - t) * 18;
 
-        targetCtx.strokeStyle = 'rgba(54, 40, 27, 0.9)';
-        targetCtx.lineWidth = Math.max(1.8, (1 - t) * 4.8);
+        // Slender dark woody shoot stem
+        targetCtx.strokeStyle = 'rgba(58, 42, 28, 0.92)';
+        targetCtx.lineWidth = Math.max(1.1, (1 - t) * 2.8);
         targetCtx.beginPath();
         targetCtx.moveTo(cx, yBase);
-        targetCtx.quadraticCurveTo((cx + endX) * 0.5, yBase - 14, endX, endY);
+        targetCtx.quadraticCurveTo((cx + endX) * 0.5, yBase - 10, endX, endY);
         targetCtx.stroke();
 
-        const needleCount = Math.floor(42 + (1 - t) * 38);
+        // Fine forked secondary shootlets + crisp individual pine needles
+        const needleCount = Math.floor(38 + (1 - t) * 34);
         for (let n = 0; n < needleCount; n++) {
-          const nt = n / needleCount;
+          const nt = 0.08 + (n / needleCount) * 0.92;
           const px = cx + (endX - cx) * nt;
-          const py = yBase + (endY - yBase) * nt - Math.sin(nt * Math.PI) * 8;
+          const py = yBase + (endY - yBase) * nt - Math.sin(nt * Math.PI) * 6;
+          const baseAng = Math.atan2(endY - yBase, endX - cx);
+          const sideFlip = n % 2 === 0 ? 1 : -1;
           const nAngle =
-            Math.atan2(endY - yBase, endX - cx) +
-            (seededRand(b * 101 + n * 3 + side) - 0.5) * 1.48;
-          const nLen = 15 + seededRand(b * 31 + n * 7) * 24 * (1 - t * 0.32);
+            baseAng + sideFlip * (0.34 + seededRand(b * 101 + n * 3 + side) * 0.58);
+          const nLen = (9 + seededRand(b * 31 + n * 7) * 15) * (1 - t * 0.25) * (0.72 + nt * 0.35);
 
           const bright = Math.floor(
-            122 + nt * 76 + t * 44 + (seededRand(n * 13 + b) - 0.5) * 28
+            112 + nt * 82 + t * 42 + (seededRand(n * 13 + b) - 0.5) * 34
           );
-          const g = Math.min(255, Math.floor(bright * 1.07));
-          const r = Math.min(255, Math.floor(bright * 0.87));
-          const bl = Math.min(255, Math.floor(bright * 0.77));
+          const g = Math.min(255, Math.floor(bright * 1.08));
+          const r = Math.min(255, Math.floor(bright * 0.85));
+          const bl = Math.min(255, Math.floor(bright * 0.74));
 
           targetCtx.strokeStyle = `rgb(${r}, ${g}, ${bl})`;
-          targetCtx.lineWidth = 2.8 + seededRand(n * 5.3) * 2.0;
+          targetCtx.lineWidth = 1.15 + seededRand(n * 5.3) * 0.95;
           targetCtx.beginPath();
           targetCtx.moveTo(px, py);
           targetCtx.lineTo(px + Math.cos(nAngle) * nLen, py + Math.sin(nAngle) * nLen);
@@ -962,15 +983,16 @@ function createConiferBoughTexture(maxAniso: number): {
       }
     }
 
-    for (let n = 0; n < 40; n++) {
-      const ang = -Math.PI * 0.5 + (seededRand(n * 19.1) - 0.5) * 1.3;
-      const len = 18 + seededRand(n * 7.3) * 36;
-      const v = Math.floor(185 + seededRand(n * 3.7) * 55);
-      targetCtx.strokeStyle = `rgb(${Math.floor(v * 0.88)}, ${v}, ${Math.floor(v * 0.8)})`;
-      targetCtx.lineWidth = 3.2;
+    // Feathery terminal leader tuft
+    for (let n = 0; n < 36; n++) {
+      const ang = -Math.PI * 0.5 + (seededRand(n * 19.1) - 0.5) * 1.15;
+      const len = 12 + seededRand(n * 7.3) * 26;
+      const v = Math.floor(178 + seededRand(n * 3.7) * 62);
+      targetCtx.strokeStyle = `rgb(${Math.floor(v * 0.86)}, ${v}, ${Math.floor(v * 0.78)})`;
+      targetCtx.lineWidth = 1.45;
       targetCtx.beginPath();
-      targetCtx.moveTo(cx, size * 0.14);
-      targetCtx.lineTo(cx + Math.cos(ang) * len, size * 0.14 + Math.sin(ang) * len);
+      targetCtx.moveTo(cx, size * 0.12);
+      targetCtx.lineTo(cx + Math.cos(ang) * len, size * 0.12 + Math.sin(ang) * len);
       targetCtx.stroke();
     }
   };
@@ -992,24 +1014,24 @@ function createConiferBoughTexture(maxAniso: number): {
     if (cancelled) return;
     ctx.clearRect(0, 0, size, size);
     ctx.drawImage(maskCanvas, 0, 0);
-    // Composite real macro pine needle photograph strictly inside the organic bough alpha cutout
+    // Composite real macro pine needle photograph strictly inside the feathery needle alpha cutout
     ctx.save();
     ctx.globalCompositeOperation = 'source-in';
-    ctx.filter = 'brightness(1.42) contrast(1.12) saturate(0.88)';
+    ctx.filter = 'brightness(1.42) contrast(1.16) saturate(0.88)';
     ctx.drawImage(img, 0, 0, size, size);
     // Subtle sunlit crown to cool shadowed lower-interior gradient for authentic 3D volume
     ctx.globalCompositeOperation = 'source-atop';
     const crownGrad = ctx.createLinearGradient(0, 0, 0, size);
-    crownGrad.addColorStop(0.0, 'rgba(235, 255, 215, 0.24)');
+    crownGrad.addColorStop(0.0, 'rgba(235, 255, 215, 0.28)');
     crownGrad.addColorStop(0.55, 'rgba(255, 255, 255, 0.0)');
-    crownGrad.addColorStop(1.0, 'rgba(10, 22, 14, 0.42)');
+    crownGrad.addColorStop(1.0, 'rgba(10, 22, 14, 0.44)');
     ctx.fillStyle = crownGrad;
     ctx.fillRect(0, 0, size, size);
     ctx.restore();
     map.needsUpdate = true;
 
     bCtx.save();
-    bCtx.filter = 'grayscale(1) contrast(1.75)';
+    bCtx.filter = 'grayscale(1) contrast(1.85)';
     bCtx.drawImage(img, 0, 0, size, size);
     bCtx.restore();
     bumpMap.needsUpdate = true;
@@ -1025,7 +1047,11 @@ function createConiferBoughTexture(maxAniso: number): {
   };
 }
 
-/** High-resolution 512x512 alpha-cutout Broadleaf / Mediterranean Crown Cluster Texture with 3D sunlit volume & bump map */
+/**
+ * High-resolution 512x512 Airy Multi-Sprig Broadleaf Foliage Texture (Oak / Maple / Beech):
+ * Paints distinct forked woody twigs clothed in hundreds of fine botanical leaves with real sky gaps
+ * between sub-sprigs (eliminating the solid chunky puffball look!).
+ */
 function createBroadleafClusterTexture(maxAniso: number): {
   map: THREE.CanvasTexture;
   bumpMap: THREE.CanvasTexture;
@@ -1041,60 +1067,107 @@ function createBroadleafClusterTexture(maxAniso: number): {
   bc.width = size;
   bc.height = size;
   const bCtx = bc.getContext('2d')!;
-  bCtx.fillStyle = '#707070';
+  bCtx.fillStyle = '#686868';
   bCtx.fillRect(0, 0, size, size);
 
   const cx = size * 0.5;
-  const cy = size * 0.52;
+  const cy = size * 0.56;
 
-  for (let pass = 0; pass < 3; pass++) {
-    const count = pass === 0 ? 240 : pass === 1 ? 290 : 210;
-    for (let i = 0; i < count; i++) {
-      const seed = pass * 1000 + i;
-      const ang = seededRand(seed * 1.7 + 3) * Math.PI * 2;
-      const rad =
-        Math.pow(seededRand(seed * 2.3 + 7), 0.66) * (size * (pass === 0 ? 0.34 : 0.43));
-      const lx = cx + Math.cos(ang) * rad;
-      const ly = cy + Math.sin(ang) * rad * 0.86 - pass * 10;
+  // 7 organic asymmetric sub-sprig centers radiating from dark branching twigs (creates lacy negative space!)
+  const sprigs = [
+    { x: cx, y: cy - 118, r: 92, ang: -Math.PI * 0.5 },
+    { x: cx - 108, y: cy - 72, r: 84, ang: -Math.PI * 0.78 },
+    { x: cx + 112, y: cy - 66, r: 86, ang: -Math.PI * 0.22 },
+    { x: cx - 134, y: cy + 28, r: 78, ang: Math.PI * 0.92 },
+    { x: cx + 128, y: cy + 34, r: 80, ang: Math.PI * 0.08 },
+    { x: cx - 54, y: cy + 88, r: 72, ang: Math.PI * 0.68 },
+    { x: cx + 58, y: cy + 82, r: 72, ang: Math.PI * 0.32 },
+  ];
 
-      const leafW = 10 + seededRand(seed * 3.1) * 14;
-      const leafH = 18 + seededRand(seed * 4.3) * 20;
-      const rot = seededRand(seed * 5.9) * Math.PI;
+  // Woody skeleton twigs connecting center stem into each leaf sprig
+  ctx.strokeStyle = '#3B2A1C';
+  ctx.lineCap = 'round';
+  for (let sIdx = 0; sIdx < sprigs.length; sIdx++) {
+    const sp = sprigs[sIdx];
+    ctx.lineWidth = 3.2;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy + 44);
+    ctx.quadraticCurveTo((cx + sp.x) * 0.52, (cy + sp.y) * 0.48, sp.x, sp.y);
+    ctx.stroke();
 
-      const lightBias = (1.0 - ly / size) * 62 + pass * 36;
-      const base = Math.min(
-        248,
-        Math.max(82, Math.floor(104 + lightBias + (seededRand(seed * 6.7) - 0.5) * 34))
-      );
-      const r = Math.min(255, Math.floor(base * 0.92));
-      const g = Math.min(255, Math.floor(base * 1.06));
-      const b = Math.min(255, Math.floor(base * 0.76));
-
-      ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
-      ctx.save();
-      ctx.translate(lx, ly);
-      ctx.rotate(rot);
+    // Fine fork twiglets inside each sprig
+    for (let fw = 0; fw < 3; fw++) {
+      const fAng = sp.ang + (fw - 1) * 0.62 + (seededRand(sIdx * 17 + fw) - 0.5) * 0.28;
+      const fLen = sp.r * (0.62 + seededRand(sIdx * 9 + fw * 3) * 0.36);
+      ctx.lineWidth = 1.6;
       ctx.beginPath();
-      ctx.ellipse(0, 0, leafW * 0.5, leafH * 0.5, 0, 0, Math.PI * 2);
-      ctx.fill();
-      // Subtle leaf midrib vein for natural specular breakup
-      ctx.strokeStyle = `rgba(${Math.min(255, r + 24)}, ${Math.min(255, g + 26)}, ${Math.min(255, b + 16)}, 0.4)`;
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      ctx.moveTo(0, -leafH * 0.36);
-      ctx.lineTo(0, leafH * 0.36);
+      ctx.moveTo(sp.x, sp.y);
+      ctx.lineTo(sp.x + Math.cos(fAng) * fLen, sp.y + Math.sin(fAng) * fLen);
       ctx.stroke();
-      ctx.restore();
+    }
+  }
 
-      const bv = Math.min(255, Math.floor(95 + pass * 58));
-      bCtx.fillStyle = `rgb(${bv}, ${bv}, ${bv})`;
-      bCtx.save();
-      bCtx.translate(lx, ly);
-      bCtx.rotate(rot);
-      bCtx.beginPath();
-      bCtx.ellipse(0, 0, leafW * 0.45, leafH * 0.45, 0, 0, Math.PI * 2);
-      bCtx.fill();
-      bCtx.restore();
+  // Three depth passes of fine crisp botanical leaves (2.5x finer than old chunky plates!)
+  for (let pass = 0; pass < 3; pass++) {
+    const leavesPerSprig = pass === 0 ? 34 : pass === 1 ? 52 : 44;
+    for (let sIdx = 0; sIdx < sprigs.length; sIdx++) {
+      const sp = sprigs[sIdx];
+      for (let i = 0; i < leavesPerSprig; i++) {
+        const seed = pass * 2000 + sIdx * 173 + i;
+        const ang = seededRand(seed * 1.7 + 3) * Math.PI * 2;
+        const rad =
+          Math.pow(seededRand(seed * 2.3 + 7), 0.78) *
+          sp.r *
+          (pass === 0 ? 0.68 : pass === 1 ? 0.96 : 1.08);
+        const lx = sp.x + Math.cos(ang) * rad;
+        const ly = sp.y + Math.sin(ang) * rad * 0.90 - pass * 5;
+        if (lx < 14 || lx > size - 14 || ly < 14 || ly > size - 14) continue;
+
+        const leafW = 4.8 + seededRand(seed * 3.1) * 5.2;
+        const leafH = 9.0 + seededRand(seed * 4.3) * 8.5;
+        const rot = ang + (seededRand(seed * 5.9) - 0.5) * 1.15;
+
+        const lightBias = (1.0 - ly / size) * 62 + pass * 36;
+        const base = Math.min(
+          250,
+          Math.max(68, Math.floor(88 + lightBias + (seededRand(seed * 6.7) - 0.5) * 44))
+        );
+        const warmShift = pass === 2 && seededRand(seed * 11.3) > 0.65 ? 1.08 : 0.94;
+        const r = Math.min(255, Math.floor(base * 0.89 * warmShift));
+        const g = Math.min(255, Math.floor(base * 1.08));
+        const b = Math.min(255, Math.floor(base * 0.70));
+
+        ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
+        ctx.save();
+        ctx.translate(lx, ly);
+        ctx.rotate(rot);
+        ctx.beginPath();
+        ctx.moveTo(0, -leafH * 0.58);
+        ctx.quadraticCurveTo(leafW * 0.72, -leafH * 0.14, leafW * 0.36, leafH * 0.22);
+        ctx.quadraticCurveTo(leafW * 0.15, leafH * 0.44, 0, leafH * 0.56);
+        ctx.quadraticCurveTo(-leafW * 0.15, leafH * 0.44, -leafW * 0.36, leafH * 0.22);
+        ctx.quadraticCurveTo(-leafW * 0.72, -leafH * 0.14, 0, -leafH * 0.58);
+        ctx.fill();
+
+        // Crisp midrib vein
+        ctx.strokeStyle = `rgba(${Math.min(255, r + 32)}, ${Math.min(255, g + 34)}, ${Math.min(255, b + 18)}, 0.48)`;
+        ctx.lineWidth = 0.85;
+        ctx.beginPath();
+        ctx.moveTo(0, -leafH * 0.42);
+        ctx.lineTo(0, leafH * 0.40);
+        ctx.stroke();
+        ctx.restore();
+
+        const bv = Math.min(255, Math.floor(78 + pass * 68));
+        bCtx.fillStyle = `rgb(${bv}, ${bv}, ${bv})`;
+        bCtx.save();
+        bCtx.translate(lx, ly);
+        bCtx.rotate(rot);
+        bCtx.beginPath();
+        bCtx.ellipse(0, 0, leafW * 0.44, leafH * 0.46, 0, 0, Math.PI * 2);
+        bCtx.fill();
+        bCtx.restore();
+      }
     }
   }
 
@@ -1106,6 +1179,149 @@ function createBroadleafClusterTexture(maxAniso: number): {
   bumpMap.anisotropy = maxAniso;
 
   return { map, bumpMap };
+}
+
+/**
+ * Second Fine Botanical Foliage Texture (512x512):
+ * Delicate slender birch/aspen/olive/cypress twig sprays with fine cascading lanceolate leaves
+ * for high-detail species variety across roadside trees and lacy shrubs.
+ */
+function createFineFoliageTexture(
+  maxAniso: number,
+  isCoastal: boolean
+): { map: THREE.CanvasTexture; bumpMap: THREE.CanvasTexture } {
+  const size = 512;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d')!;
+  ctx.clearRect(0, 0, size, size);
+
+  const bc = document.createElement('canvas');
+  bc.width = size;
+  bc.height = size;
+  const bCtx = bc.getContext('2d')!;
+  bCtx.fillStyle = '#686868';
+  bCtx.fillRect(0, 0, size, size);
+
+  const cx = size * 0.5;
+  const stemBaseY = isCoastal ? size * 0.90 : size * 0.82;
+  const twigCount = isCoastal ? 14 : 11;
+
+  for (let t = 0; t < twigCount; t++) {
+    const spread = (t / (twigCount - 1) - 0.5) * 2;
+    const tipX = cx + spread * (isCoastal ? 158 : 205) + (seededRand(t * 7.1) - 0.5) * 28;
+    const tipY = isCoastal
+      ? 42 + Math.abs(spread) * 145 + seededRand(t * 3.9) * 35
+      : 54 + Math.abs(spread) * 110 + seededRand(t * 5.3) * 44;
+    const ctrlX = cx + spread * (isCoastal ? 70 : 128);
+    const ctrlY = isCoastal ? (stemBaseY + tipY) * 0.54 : Math.min(stemBaseY, tipY) - 24;
+
+    // Fine slender twig stem
+    ctx.strokeStyle = isCoastal ? '#3E3326' : '#503C2A';
+    ctx.lineWidth = 1.9;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(cx, stemBaseY);
+    ctx.quadraticCurveTo(ctrlX, ctrlY, tipX, tipY);
+    ctx.stroke();
+
+    // Fine feathery foliage leaves along each arching branchlet
+    const leafPairs = isCoastal ? 30 : 24;
+    for (let k = 0; k < leafPairs; k++) {
+      const u = 0.14 + (k / leafPairs) * 0.86;
+      const inv = 1 - u;
+      const px = inv * inv * cx + 2 * inv * u * ctrlX + u * u * tipX;
+      const py = inv * inv * stemBaseY + 2 * inv * u * ctrlY + u * u * tipY;
+      const dx = 2 * inv * (ctrlX - cx) + 2 * u * (tipX - ctrlX);
+      const dy = 2 * inv * (ctrlY - stemBaseY) + 2 * u * (tipY - ctrlY);
+      const tang = Math.atan2(dy, dx);
+
+      for (const side of [-1, 1]) {
+        const seed = t * 500 + k * 13 + side * 7;
+        const offsetDist = 4 + seededRand(seed * 2.1) * (isCoastal ? 16 : 22);
+        const lAng = tang + side * (0.48 + seededRand(seed * 3.7) * 0.62);
+        const lx = px + Math.cos(lAng) * offsetDist;
+        const ly = py + Math.sin(lAng) * offsetDist;
+        if (lx < 10 || lx > size - 10 || ly < 10 || ly > size - 10) continue;
+
+        const leafW = isCoastal ? 3.2 + seededRand(seed * 4.3) * 3.4 : 4.2 + seededRand(seed * 4.3) * 4.8;
+        const leafH = isCoastal ? 9.5 + seededRand(seed * 5.1) * 8.0 : 8.5 + seededRand(seed * 5.1) * 7.5;
+
+        const sunBias = (1.0 - ly / size) * 66 + u * 34;
+        const lum = Math.min(252, Math.max(76, Math.floor(96 + sunBias + (seededRand(seed * 6.9) - 0.5) * 42)));
+        const r = Math.min(255, Math.floor(lum * (isCoastal ? 0.84 : 0.94)));
+        const g = Math.min(255, Math.floor(lum * 1.08));
+        const b = Math.min(255, Math.floor(lum * (isCoastal ? 0.74 : 0.66)));
+
+        ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
+        ctx.save();
+        ctx.translate(lx, ly);
+        ctx.rotate(lAng + Math.PI * 0.5);
+        ctx.beginPath();
+        ctx.moveTo(0, -leafH * 0.55);
+        ctx.quadraticCurveTo(leafW * 0.72, 0, 0, leafH * 0.55);
+        ctx.quadraticCurveTo(-leafW * 0.72, 0, 0, -leafH * 0.55);
+        ctx.fill();
+        ctx.restore();
+
+        const bv = Math.min(255, Math.floor(92 + u * 120));
+        bCtx.fillStyle = `rgb(${bv}, ${bv}, ${bv})`;
+        bCtx.save();
+        bCtx.translate(lx, ly);
+        bCtx.rotate(lAng + Math.PI * 0.5);
+        bCtx.beginPath();
+        bCtx.ellipse(0, 0, leafW * 0.4, leafH * 0.44, 0, 0, Math.PI * 2);
+        bCtx.fill();
+        bCtx.restore();
+      }
+    }
+  }
+
+  const map = new THREE.CanvasTexture(c);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.anisotropy = maxAniso;
+
+  const bumpMap = new THREE.CanvasTexture(bc);
+  bumpMap.anisotropy = maxAniso;
+
+  return { map, bumpMap };
+}
+
+/** Crisp Papery Silver Birch Bark Texture (white-grey bark with horizontal charcoal lenticels & dark root crevices) */
+function createBirchBarkTexture(maxAniso: number): THREE.CanvasTexture {
+  const w = 128;
+  const h = 256;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d')!;
+
+  const grad = ctx.createLinearGradient(0, h, 0, 0);
+  grad.addColorStop(0.0, '#3a342e');
+  grad.addColorStop(0.18, '#b9b4aa');
+  grad.addColorStop(0.55, '#e2dfd7');
+  grad.addColorStop(1.0, '#eae7df');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+
+  // Subtle papery horizontal striations & dark charcoal lenticel knots
+  for (let i = 0; i < 95; i++) {
+    const y = seededRand(i * 3.1 + 1) * h;
+    const x = seededRand(i * 5.7 + 2) * w;
+    const len = 8 + seededRand(i * 8.3) * 28;
+    const thick = 1.0 + seededRand(i * 4.1) * 2.4;
+    ctx.fillStyle =
+      i % 4 === 0 ? 'rgba(34, 30, 26, 0.78)' : 'rgba(92, 84, 74, 0.42)';
+    ctx.fillRect(x, y, len, thick);
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = maxAniso;
+  return tex;
 }
 
 /** Alpha-cutout Roadside Grass Tuft & Alpine Wildflower Texture (256x256) */
@@ -1155,58 +1371,296 @@ function createGrassWildflowerTexture(maxAniso: number, env: RouteEnvironmentId)
   return tex;
 }
 
+/** Helper: gently arched 3D foliage bough card (non-flat organic curvature + baked radial AO) */
+function createCurvedFoliageCard(
+  width: number,
+  height: number,
+  droopDepth: number,
+  cupDepth: number,
+  baseBrightness: number,
+  tipBrightness: number
+): THREE.BufferGeometry {
+  const geo = new THREE.PlaneGeometry(width, height, 2, 2);
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  const colors = new Float32Array(pos.count * 3);
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const nx = x / Math.max(0.001, width * 0.5);
+    const ny = y / Math.max(0.001, height * 0.5); // -1 bottom/inner, +1 top/outer
+    const arch = -(nx * nx) * cupDepth - Math.max(0, ny) * Math.max(0, ny) * droopDepth;
+    pos.setZ(i, arch);
+
+    const t = Math.max(0, Math.min(1, (ny + 1) * 0.5));
+    const lum = baseBrightness + (tipBrightness - baseBrightness) * t - (1 - Math.abs(nx)) * 0.04;
+    const c = Math.max(0.32, Math.min(1.18, lum));
+    colors[i * 3] = c * 0.98;
+    colors[i * 3 + 1] = c;
+    colors[i * 3 + 2] = c * 0.94;
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Realistic Fine-Detailed Alpine Spruce / Fir Canopy:
+ * 8 staggered irregular whorls of 56 finely feathered drooping bough cards + tufted leader spire
+ * (smaller individual boughs with randomized length/pitch eliminate chunky stacked cones!)
+ */
 function createConiferCanopyGeometry(): THREE.BufferGeometry {
   const parts: THREE.BufferGeometry[] = [];
-  for (let i = 0; i < 4; i++) {
-    const ang = (i / 4) * Math.PI;
-    const p = new THREE.PlaneGeometry(3.4, 5.2, 1, 1);
-    p.translate(0, 2.55, 0);
-    p.rotateY(ang);
-    parts.push(p);
-  }
   const tiers = [
-    { y: 1.05, r: 1.55, tilt: 0.46, count: 5 },
-    { y: 2.35, r: 1.22, tilt: 0.42, count: 4 },
-    { y: 3.55, r: 0.85, tilt: 0.36, count: 4 },
+    { y: 0.62, r: 1.72, boughW: 1.24, boughL: 1.74, tilt: 0.60, count: 9, bMin: 0.48, bMax: 0.84 },
+    { y: 1.30, r: 1.56, boughW: 1.18, boughL: 1.62, tilt: 0.55, count: 8, bMin: 0.54, bMax: 0.90 },
+    { y: 1.98, r: 1.38, boughW: 1.08, boughL: 1.48, tilt: 0.50, count: 8, bMin: 0.60, bMax: 0.94 },
+    { y: 2.64, r: 1.18, boughW: 0.96, boughL: 1.32, tilt: 0.45, count: 7, bMin: 0.66, bMax: 0.98 },
+    { y: 3.26, r: 0.96, boughW: 0.86, boughL: 1.16, tilt: 0.40, count: 7, bMin: 0.72, bMax: 1.04 },
+    { y: 3.84, r: 0.74, boughW: 0.74, boughL: 0.98, tilt: 0.34, count: 6, bMin: 0.78, bMax: 1.08 },
+    { y: 4.38, r: 0.52, boughW: 0.62, boughL: 0.82, tilt: 0.28, count: 6, bMin: 0.84, bMax: 1.12 },
+    { y: 4.86, r: 0.32, boughW: 0.50, boughL: 0.66, tilt: 0.22, count: 5, bMin: 0.88, bMax: 1.16 },
   ];
+
+  let seed = 13;
   for (const tier of tiers) {
     for (let k = 0; k < tier.count; k++) {
-      const ang = (k / tier.count) * Math.PI * 2 + tier.y;
-      const bough = new THREE.PlaneGeometry(tier.r * 1.45, tier.r * 1.45, 1, 1);
-      bough.rotateX(-Math.PI * 0.5 + tier.tilt);
-      bough.translate(0, tier.y, tier.r * 0.38);
-      bough.rotateY(ang);
-      parts.push(bough);
+      seed += 1;
+      const ang =
+        (k / tier.count) * Math.PI * 2 +
+        tier.y * 1.42 +
+        (seededRand(seed * 3.1) - 0.5) * 0.42;
+      const lenVar = 0.76 + seededRand(seed * 7.3) * 0.42;
+      const widVar = 0.82 + seededRand(seed * 5.9) * 0.32;
+      const card = createCurvedFoliageCard(
+        tier.boughW * widVar,
+        tier.boughL * lenVar,
+        -0.26 * lenVar,
+        -0.16 * widVar,
+        tier.bMin,
+        tier.bMax
+      );
+      card.rotateX(Math.PI * 0.5 + tier.tilt * 0.74 + (seededRand(seed * 4.9) - 0.5) * 0.24);
+      card.rotateZ((seededRand(seed * 6.1) - 0.5) * 0.32);
+      card.translate(
+        (seededRand(seed * 8.3) - 0.5) * 0.14,
+        tier.y + (seededRand(seed * 2.3) - 0.5) * 0.24,
+        tier.r * (0.38 + seededRand(seed * 9.7) * 0.16)
+      );
+      card.rotateY(ang);
+      parts.push(card);
+    }
+  }
+
+  // Slender feathered alpine leader spire (4 staggered narrow shoots)
+  for (let i = 0; i < 4; i++) {
+    const spire = createCurvedFoliageCard(0.68, 1.55, 0.06, 0.08, 0.84, 1.18);
+    spire.translate(0, 5.42 + (i % 2) * 0.14, 0.04);
+    spire.rotateY((i / 4) * Math.PI + 0.35);
+    parts.push(spire);
+  }
+
+  return mergeSimpleGeometries(parts);
+}
+
+/**
+ * Archetype 2 — Windswept Mountain Pine / Alpine Larch Canopy:
+ * Open lower trunk crowned by 5 asymmetric horizontal/upswept layered bough pads with airy sky gaps
+ * between tiers so adjacent evergreens have dramatically different silhouettes!
+ */
+function createMountainPineCanopyGeometry(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const pads = [
+    { x: 0.92, y: 2.85, z: 0.48, r: 1.15, count: 6, ao: 0.82 },
+    { x: -0.96, y: 3.18, z: -0.36, r: 1.22, count: 7, ao: 0.86 },
+    { x: 0.24, y: 3.62, z: -0.88, r: 1.18, count: 6, ao: 0.90 },
+    { x: -0.32, y: 3.92, z: 0.76, r: 1.10, count: 6, ao: 0.94 },
+    { x: 0.54, y: 4.46, z: 0.12, r: 1.05, count: 6, ao: 1.02 },
+    { x: -0.18, y: 4.92, z: -0.14, r: 0.98, count: 7, ao: 1.10 },
+  ];
+
+  let seed = 311;
+  for (const pad of pads) {
+    for (let k = 0; k < pad.count; k++) {
+      seed += 1;
+      const ang = (k / pad.count) * Math.PI * 2 + seededRand(seed * 3.7) * 0.55;
+      const w = pad.r * (0.76 + seededRand(seed * 5.1) * 0.38);
+      const l = pad.r * (0.94 + seededRand(seed * 6.7) * 0.36);
+      const card = createCurvedFoliageCard(w, l, 0.14, 0.12, pad.ao * 0.68, pad.ao * 1.12);
+      // Nearly horizontal windswept pine needle sprays
+      card.rotateX(Math.PI * 0.5 + 0.14 + (seededRand(seed * 4.3) - 0.5) * 0.34);
+      card.rotateZ((seededRand(seed * 2.9) - 0.5) * 0.35);
+      card.translate(0, (seededRand(seed * 7.9) - 0.5) * 0.22, pad.r * 0.34);
+      card.rotateY(ang);
+      card.translate(pad.x, pad.y, pad.z);
+      parts.push(card);
     }
   }
   return mergeSimpleGeometries(parts);
 }
 
+/**
+ * Archetype 3 — Airy Detailed Broadleaf Crown (Oak / Maple / Mediterranean Umbrella Pine):
+ * 22 smaller multi-scale feathery leaf-sprig tufts (0.84-1.46m instead of 2.5m chunky plates)
+ * clustered organically around the visible forked limbs with deep interior shadow & sunlit outer twigs.
+ */
 function createBroadleafCanopyGeometry(isCoastal: boolean): THREE.BufferGeometry {
   const parts: THREE.BufferGeometry[] = [];
-  const clusters = isCoastal
+  const tufts = isCoastal
     ? [
-        { x: 0.0, y: 2.8, z: 0.0, s: 2.9 },
-        { x: 1.2, y: 2.55, z: 0.5, s: 2.2 },
-        { x: -1.15, y: 2.6, z: -0.4, s: 2.3 },
-        { x: 0.25, y: 2.65, z: -1.05, s: 2.1 },
-        { x: -0.35, y: 2.55, z: 1.0, s: 2.1 },
+        // Wide airy Mediterranean umbrella crown with feathery outer rim
+        { x: 0.0, y: 3.85, z: 0.0, s: 1.48, ao: 1.04 },
+        { x: 0.85, y: 3.72, z: 0.45, s: 1.32, ao: 0.98 },
+        { x: -0.92, y: 3.68, z: -0.35, s: 1.34, ao: 0.98 },
+        { x: 0.35, y: 3.76, z: -0.88, s: 1.28, ao: 1.00 },
+        { x: -0.44, y: 3.64, z: 0.86, s: 1.26, ao: 0.94 },
+        { x: 1.62, y: 3.25, z: 0.72, s: 1.22, ao: 0.90 },
+        { x: -1.58, y: 3.30, z: -0.60, s: 1.24, ao: 0.92 },
+        { x: 0.56, y: 3.36, z: -1.52, s: 1.18, ao: 0.90 },
+        { x: -0.68, y: 3.20, z: 1.48, s: 1.18, ao: 0.86 },
+        { x: 1.42, y: 3.50, z: -0.85, s: 1.16, ao: 0.96 },
+        { x: -1.36, y: 3.44, z: 0.88, s: 1.16, ao: 0.92 },
+        { x: 1.88, y: 3.05, z: -0.10, s: 1.02, ao: 0.88 },
+        { x: -1.82, y: 3.12, z: 0.16, s: 1.04, ao: 0.88 },
+        { x: 0.12, y: 4.18, z: -0.22, s: 1.18, ao: 1.12 },
+        { x: -0.32, y: 4.08, z: 0.34, s: 1.12, ao: 1.08 },
+        { x: 0.08, y: 3.08, z: 0.08, s: 1.36, ao: 0.56 },
+        { x: 0.78, y: 2.98, z: 0.32, s: 1.12, ao: 0.60 },
+        { x: -0.76, y: 3.02, z: -0.28, s: 1.12, ao: 0.62 },
       ]
     : [
-        { x: 0.0, y: 2.65, z: 0.0, s: 2.75 },
-        { x: 0.95, y: 2.15, z: 0.55, s: 2.1 },
-        { x: -0.95, y: 2.25, z: -0.45, s: 2.15 },
-        { x: 0.1, y: 3.35, z: -0.25, s: 2.0 },
-        { x: -0.25, y: 2.05, z: 0.9, s: 1.95 },
+        // Organic irregular multi-lobed Oak / Maple crown with dappled sky gaps
+        { x: 0.0, y: 4.28, z: 0.0, s: 1.44, ao: 1.06 },
+        { x: -0.45, y: 4.78, z: -0.26, s: 1.16, ao: 1.14 },
+        { x: 0.52, y: 4.62, z: 0.24, s: 1.14, ao: 1.12 },
+        { x: 1.05, y: 3.92, z: -0.68, s: 1.24, ao: 1.02 },
+        { x: -1.04, y: 3.88, z: 0.64, s: 1.24, ao: 0.98 },
+        { x: 0.94, y: 3.84, z: 0.78, s: 1.18, ao: 0.96 },
+        { x: -0.96, y: 4.02, z: -0.68, s: 1.22, ao: 1.02 },
+        { x: 1.56, y: 3.24, z: 0.78, s: 1.22, ao: 0.88 },
+        { x: -1.52, y: 3.36, z: -0.62, s: 1.24, ao: 0.90 },
+        { x: 0.42, y: 3.44, z: -1.42, s: 1.20, ao: 0.92 },
+        { x: -0.48, y: 3.08, z: 1.38, s: 1.18, ao: 0.84 },
+        { x: 1.62, y: 3.42, z: -0.24, s: 1.06, ao: 0.90 },
+        { x: -1.58, y: 3.18, z: 0.34, s: 1.08, ao: 0.86 },
+        { x: -0.18, y: 3.55, z: 1.18, s: 1.08, ao: 0.92 },
+        { x: 0.14, y: 3.68, z: -1.16, s: 1.10, ao: 0.96 },
+        { x: 1.18, y: 2.74, z: 0.46, s: 1.04, ao: 0.72 },
+        { x: -1.12, y: 2.82, z: -0.44, s: 1.06, ao: 0.74 },
+        { x: 0.08, y: 2.78, z: 0.10, s: 1.38, ao: 0.54 },
+        { x: 0.48, y: 3.16, z: -0.32, s: 1.18, ao: 0.66 },
+        { x: -0.52, y: 3.14, z: 0.36, s: 1.16, ao: 0.64 },
+        { x: 0.06, y: 5.05, z: 0.05, s: 0.94, ao: 1.16 },
+        { x: 1.28, y: 4.18, z: 0.12, s: 0.96, ao: 1.04 },
       ];
 
-  for (const c of clusters) {
+  let seed = 41;
+  for (const c of tufts) {
+    // 3 compact curved crossed sprig cards per tuft (rich feathery 3D volume with fine sky gaps)
     for (let k = 0; k < 3; k++) {
-      const p = new THREE.PlaneGeometry(c.s, c.s, 1, 1);
-      p.rotateY((k / 3) * Math.PI + c.x);
-      p.rotateX(k === 2 ? 0.45 : -0.18);
-      p.translate(c.x, c.y, c.z);
-      parts.push(p);
+      seed += 1;
+      const card = createCurvedFoliageCard(
+        c.s,
+        c.s * 0.94,
+        0.16 * (c.s / 1.4),
+        0.18 * (c.s / 1.4),
+        c.ao * 0.70,
+        c.ao * 1.14
+      );
+      card.rotateY((k / 3) * Math.PI + seededRand(seed * 3.7) * 0.8);
+      card.rotateX(k === 2 ? 0.78 : -0.26 + k * 0.44);
+      card.rotateZ((seededRand(seed * 5.3) - 0.5) * 0.48);
+      card.translate(c.x, c.y, c.z);
+      parts.push(card);
+    }
+  }
+  return mergeSimpleGeometries(parts);
+}
+
+/**
+ * Archetype 4 — Slender Silver Birch / Alpine Aspen (Alpine & Sunset) OR Sculpted Mediterranean Cypress (Coastal):
+ * Tall, fine-textured lacy silhouette adding unmistakable roadside botanical diversity!
+ */
+function createSlenderTreeCanopyGeometry(isCoastal: boolean): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  let seed = 521;
+
+  if (isCoastal) {
+    // Sculpted Tuscan / Mediterranean Cypress: tall slender vertical feathered spire
+    const levels = 11;
+    for (let lv = 0; lv < levels; lv++) {
+      const t = lv / (levels - 1);
+      const y = 1.05 + t * 4.95;
+      const radius = Math.sin(Math.pow(t, 0.72) * Math.PI) * 0.54 + (1 - t) * 0.16;
+      const count = t > 0.8 ? 3 : 4;
+      for (let k = 0; k < count; k++) {
+        seed += 1;
+        const ang = (k / count) * Math.PI * 2 + lv * 0.95 + (seededRand(seed * 3.3) - 0.5) * 0.3;
+        const s = 0.62 + radius * 1.15;
+        const ao = 0.66 + t * 0.46;
+        const card = createCurvedFoliageCard(s * 0.82, s * 1.18, 0.08, 0.10, ao * 0.76, ao * 1.14);
+        card.rotateX(-0.18 + (seededRand(seed * 4.7) - 0.5) * 0.22);
+        card.rotateZ((seededRand(seed * 5.9) - 0.5) * 0.24);
+        card.translate(0, y, radius * 0.62);
+        card.rotateY(ang);
+        parts.push(card);
+      }
+    }
+  } else {
+    // Graceful Silver Birch / Alpine Aspen: airy cascading fine-leaf clusters along slender ascending boughs
+    const clusters = [
+      { x: 0.0, y: 5.25, z: 0.0, s: 1.06, ao: 1.14 },
+      { x: 0.34, y: 4.86, z: -0.22, s: 1.02, ao: 1.08 },
+      { x: -0.38, y: 4.72, z: 0.28, s: 1.04, ao: 1.06 },
+      { x: 0.62, y: 4.30, z: 0.32, s: 1.10, ao: 1.00 },
+      { x: -0.66, y: 4.18, z: -0.34, s: 1.12, ao: 1.00 },
+      { x: 0.22, y: 4.02, z: -0.66, s: 1.06, ao: 0.96 },
+      { x: -0.28, y: 3.88, z: 0.68, s: 1.04, ao: 0.94 },
+      { x: 0.84, y: 3.55, z: -0.24, s: 1.08, ao: 0.92 },
+      { x: -0.82, y: 3.46, z: 0.26, s: 1.08, ao: 0.90 },
+      { x: 0.52, y: 3.12, z: 0.58, s: 1.02, ao: 0.84 },
+      { x: -0.54, y: 3.04, z: -0.56, s: 1.02, ao: 0.84 },
+      { x: 0.05, y: 3.48, z: 0.05, s: 1.14, ao: 0.66 },
+      { x: 0.72, y: 2.68, z: 0.14, s: 0.92, ao: 0.78 },
+      { x: -0.68, y: 2.62, z: -0.18, s: 0.92, ao: 0.78 },
+      { x: -0.12, y: 5.58, z: 0.08, s: 0.84, ao: 1.18 },
+    ];
+    for (const c of clusters) {
+      for (let k = 0; k < 3; k++) {
+        seed += 1;
+        const card = createCurvedFoliageCard(c.s, c.s * 1.06, -0.14, 0.12, c.ao * 0.72, c.ao * 1.14);
+        card.rotateY((k / 3) * Math.PI + seededRand(seed * 3.1) * 0.9);
+        card.rotateX(k === 2 ? 0.62 : -0.20 + k * 0.36);
+        card.rotateZ((seededRand(seed * 6.3) - 0.5) * 0.42);
+        card.translate(c.x, c.y, c.z);
+        parts.push(card);
+      }
+    }
+  }
+  return mergeSimpleGeometries(parts);
+}
+
+/** Dense Fine-Detailed Roadside Shrub / Alpine Juniper & Heather Bush (compact lacy multi-sprig tufts + baked AO) */
+function createRoadsideShrubGeometry(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const lobes = [
+    { x: 0, y: 0.44, z: 0, s: 0.78, ao: 0.92 },
+    { x: 0.36, y: 0.34, z: 0.22, s: 0.66, ao: 0.86 },
+    { x: -0.34, y: 0.36, z: -0.22, s: 0.68, ao: 0.88 },
+    { x: -0.22, y: 0.32, z: 0.32, s: 0.62, ao: 0.82 },
+    { x: 0.24, y: 0.33, z: -0.30, s: 0.64, ao: 0.84 },
+    { x: 0.04, y: 0.56, z: -0.06, s: 0.58, ao: 1.02 },
+    { x: -0.44, y: 0.26, z: 0.12, s: 0.52, ao: 0.78 },
+    { x: 0.42, y: 0.26, z: -0.10, s: 0.52, ao: 0.78 },
+  ];
+  let seed = 91;
+  for (const l of lobes) {
+    for (let k = 0; k < 3; k++) {
+      seed += 1;
+      const card = createCurvedFoliageCard(l.s, l.s * 0.88, 0.10, 0.12, l.ao * 0.66, l.ao * 1.10);
+      card.rotateY((k / 3) * Math.PI + seededRand(seed * 4.1));
+      card.rotateX(k === 2 ? 0.62 : -0.16 + k * 0.28);
+      card.translate(l.x, l.y, l.z);
+      parts.push(card);
     }
   }
   return mergeSimpleGeometries(parts);
@@ -1502,32 +1956,422 @@ function createOutdoorEnvironmentTexture(palette: WorldPalette): THREE.CanvasTex
   return tex;
 }
 
-/** Flared organic tree trunk geometry (wider root flare at base, tapering smoothly upward) */
-function createTaperedTrunkGeometry(height = 3.2): THREE.BufferGeometry {
+/** Helper: build a smoothly tapered curved woody branch segment between two 3D points */
+function createWoodLimbSegment(
+  p0: THREE.Vector3,
+  p1: THREE.Vector3,
+  rBottom: number,
+  rTop: number,
+  radialSegs = 7
+): THREE.BufferGeometry {
+  const dir = new THREE.Vector3().subVectors(p1, p0);
+  const len = Math.max(0.05, dir.length());
+  const cyl = new THREE.CylinderGeometry(rTop, rBottom, len, radialSegs, 1, false);
+  const quat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+  const mid = new THREE.Vector3().addVectors(p0, p1).multiplyScalar(0.5);
+  cyl.applyQuaternion(quat);
+  cyl.translate(mid.x, mid.y, mid.z);
+  return cyl;
+}
+
+/** Realistic Alpine Spruce Trunk: flared root buttress, slightly organic lean + lower woody bough stubs */
+function createConiferTrunkGeometry(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
   const pts = [
-    new THREE.Vector2(0.32, 0),
-    new THREE.Vector2(0.24, height * 0.14),
-    new THREE.Vector2(0.19, height * 0.45),
-    new THREE.Vector2(0.14, height * 0.78),
-    new THREE.Vector2(0.08, height),
+    new THREE.Vector2(0.36, 0),
+    new THREE.Vector2(0.24, 0.42),
+    new THREE.Vector2(0.19, 1.45),
+    new THREE.Vector2(0.14, 3.05),
+    new THREE.Vector2(0.08, 4.65),
+    new THREE.Vector2(0.03, 5.55),
   ];
-  const geo = new THREE.LatheGeometry(pts, 10);
+  const trunk = new THREE.LatheGeometry(pts, 10);
+  // Subtle organic S-bend so trunks never look like machine-turned dowels
+  const pos = trunk.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    const y = pos.getY(i);
+    pos.setX(i, pos.getX(i) + Math.sin(y * 0.65) * 0.055);
+    pos.setZ(i, pos.getZ(i) + Math.cos(y * 0.52) * 0.04);
+  }
+  trunk.computeVertexNormals();
+  parts.push(trunk);
+
+  // Radiating lower woody bough stubs & deadwood branches beneath evergreen skirt
+  for (let b = 0; b < 8; b++) {
+    const ang = (b / 8) * Math.PI * 2 + 0.35;
+    const y0 = 1.05 + (b % 4) * 0.46;
+    const len = 0.62 + seededRand(b * 9.1) * 0.45;
+    const start = new THREE.Vector3(Math.cos(ang) * 0.08, y0, Math.sin(ang) * 0.08);
+    const end = new THREE.Vector3(
+      Math.cos(ang) * (0.08 + len),
+      y0 - 0.14 + seededRand(b * 3.7) * 0.16,
+      Math.sin(ang) * (0.08 + len)
+    );
+    parts.push(createWoodLimbSegment(start, end, 0.055, 0.018, 5));
+  }
+  return mergeSimpleGeometries(parts);
+}
+
+/** Realistic Branching Broadleaf Tree Trunk: flared roots + crooked trunk splitting into primary & secondary limbs */
+function createBroadleafTrunkGeometry(isCoastal: boolean): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const mainH = isCoastal ? 2.55 : 2.35;
+  const pts = [
+    new THREE.Vector2(0.42, 0),
+    new THREE.Vector2(0.28, 0.42),
+    new THREE.Vector2(0.22, mainH * 0.58),
+    new THREE.Vector2(0.18, mainH),
+  ];
+  const mainTrunk = new THREE.LatheGeometry(pts, 10);
+  const mp = mainTrunk.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < mp.count; i++) {
+    const y = mp.getY(i);
+    mp.setX(i, mp.getX(i) + Math.sin(y * 0.95) * 0.09);
+    mp.setZ(i, mp.getZ(i) + Math.cos(y * 0.72) * 0.07);
+  }
+  mainTrunk.computeVertexNormals();
+  parts.push(mainTrunk);
+
+  const forkOrigin = new THREE.Vector3(Math.sin(mainH * 0.95) * 0.09, mainH - 0.18, Math.cos(mainH * 0.72) * 0.07);
+  const limbs = isCoastal
+    ? [
+        new THREE.Vector3(1.28, 3.25, 0.56),
+        new THREE.Vector3(-1.26, 3.30, -0.45),
+        new THREE.Vector3(0.42, 3.38, -1.18),
+        new THREE.Vector3(-0.48, 3.22, 1.15),
+        new THREE.Vector3(0.08, 3.65, -0.08),
+      ]
+    : [
+        new THREE.Vector3(1.18, 3.25, 0.65),
+        new THREE.Vector3(-1.16, 3.38, -0.50),
+        new THREE.Vector3(0.32, 3.45, -1.08),
+        new THREE.Vector3(-0.38, 3.12, 1.05),
+        new THREE.Vector3(-0.10, 4.18, -0.10),
+      ];
+
+  for (let i = 0; i < limbs.length; i++) {
+    const tip = limbs[i];
+    const mid = new THREE.Vector3().lerpVectors(forkOrigin, tip, 0.54);
+    mid.y += 0.14;
+    mid.x += (i % 2 === 0 ? 1 : -1) * 0.10;
+    parts.push(createWoodLimbSegment(forkOrigin, mid, 0.115, 0.075, 6));
+    parts.push(createWoodLimbSegment(mid, tip, 0.075, 0.036, 6));
+    // Secondary fork off-shoot
+    const twigTip = new THREE.Vector3(
+      tip.x * 0.78 + (i % 2 === 0 ? -0.35 : 0.35),
+      tip.y + 0.42,
+      tip.z * 0.78 + (i % 3 === 0 ? 0.32 : -0.28)
+    );
+    parts.push(createWoodLimbSegment(mid, twigTip, 0.055, 0.022, 5));
+  }
+  return mergeSimpleGeometries(parts);
+}
+
+/** Windswept Mountain Pine / Larch Trunk: taller open lower bole splitting into high gnarled boughs */
+function createMountainPineTrunkGeometry(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const pts = [
+    new THREE.Vector2(0.34, 0),
+    new THREE.Vector2(0.22, 0.45),
+    new THREE.Vector2(0.18, 1.85),
+    new THREE.Vector2(0.14, 3.25),
+    new THREE.Vector2(0.08, 4.55),
+    new THREE.Vector2(0.04, 5.10),
+  ];
+  const trunk = new THREE.LatheGeometry(pts, 9);
+  const pos = trunk.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    const y = pos.getY(i);
+    pos.setX(i, pos.getX(i) + Math.sin(y * 0.58 + 0.4) * 0.12);
+    pos.setZ(i, pos.getZ(i) + Math.cos(y * 0.46) * 0.08);
+  }
+  trunk.computeVertexNormals();
+  parts.push(trunk);
+
+  const boughs: Array<[THREE.Vector3, THREE.Vector3]> = [
+    [new THREE.Vector3(0.08, 2.55, 0.04), new THREE.Vector3(0.92, 2.85, 0.48)],
+    [new THREE.Vector3(-0.06, 2.86, -0.02), new THREE.Vector3(-0.96, 3.18, -0.36)],
+    [new THREE.Vector3(0.02, 3.30, -0.05), new THREE.Vector3(0.24, 3.62, -0.88)],
+    [new THREE.Vector3(-0.04, 3.60, 0.04), new THREE.Vector3(-0.32, 3.92, 0.76)],
+    [new THREE.Vector3(0.04, 4.08, 0.02), new THREE.Vector3(0.54, 4.46, 0.12)],
+  ];
+  for (const [start, end] of boughs) {
+    parts.push(createWoodLimbSegment(start, end, 0.072, 0.024, 5));
+  }
+  return mergeSimpleGeometries(parts);
+}
+
+/** Graceful Slender Silver Birch / Aspen (or Coastal Cypress) Trunk with fine ascending branches */
+function createSlenderTreeTrunkGeometry(isCoastal: boolean): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const topH = isCoastal ? 5.25 : 4.85;
+  const pts = [
+    new THREE.Vector2(isCoastal ? 0.24 : 0.21, 0),
+    new THREE.Vector2(isCoastal ? 0.16 : 0.14, 0.45),
+    new THREE.Vector2(isCoastal ? 0.13 : 0.11, topH * 0.48),
+    new THREE.Vector2(isCoastal ? 0.07 : 0.065, topH * 0.82),
+    new THREE.Vector2(0.025, topH),
+  ];
+  const trunk = new THREE.LatheGeometry(pts, 9);
+  const pos = trunk.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    const y = pos.getY(i);
+    const sway = isCoastal ? 0.03 : 0.095;
+    pos.setX(i, pos.getX(i) + Math.sin(y * 0.78) * sway);
+    pos.setZ(i, pos.getZ(i) + Math.cos(y * 0.62) * (sway * 0.75));
+  }
+  trunk.computeVertexNormals();
+  parts.push(trunk);
+
+  if (!isCoastal) {
+    const birchLimbs: Array<[THREE.Vector3, THREE.Vector3]> = [
+      [new THREE.Vector3(0.04, 2.25, 0.02), new THREE.Vector3(0.74, 3.45, -0.22)],
+      [new THREE.Vector3(-0.04, 2.45, -0.02), new THREE.Vector3(-0.76, 3.52, 0.24)],
+      [new THREE.Vector3(0.02, 2.85, 0.03), new THREE.Vector3(0.46, 4.18, 0.34)],
+      [new THREE.Vector3(-0.02, 3.05, -0.03), new THREE.Vector3(-0.54, 4.12, -0.34)],
+      [new THREE.Vector3(0.0, 3.45, -0.02), new THREE.Vector3(0.24, 4.72, -0.28)],
+      [new THREE.Vector3(0.0, 3.55, 0.02), new THREE.Vector3(-0.28, 4.66, 0.30)],
+    ];
+    for (const [start, end] of birchLimbs) {
+      parts.push(createWoodLimbSegment(start, end, 0.046, 0.014, 5));
+    }
+  }
+  return mergeSimpleGeometries(parts);
+}
+
+/** Realistic Extruded Corrugated W-Beam Steel or Chamfered Alpine Timber Guardrail Beam */
+function createGuardrailBeamGeometry(isTimber: boolean, length: number): THREE.BufferGeometry {
+  if (isTimber) {
+    // Chamfered heavy alpine timber log rail with steel backing strap
+    const timber = new THREE.CylinderGeometry(0.105, 0.105, length, 8);
+    timber.rotateX(Math.PI / 2);
+    const backing = new THREE.BoxGeometry(0.035, 0.14, length);
+    backing.translate(-0.085, 0, 0);
+    return mergeSimpleGeometries([timber, backing]);
+  }
+  // Authentic double-corrugated highway steel W-beam cross section extruded along Z
+  const shape = new THREE.Shape();
+  shape.moveTo(-0.045, -0.155);
+  shape.lineTo(0.032, -0.110);
+  shape.lineTo(0.032, -0.052);
+  shape.lineTo(-0.018, 0.0);
+  shape.lineTo(0.032, 0.052);
+  shape.lineTo(0.032, 0.110);
+  shape.lineTo(-0.045, 0.155);
+  shape.lineTo(-0.068, 0.142);
+  shape.lineTo(0.008, 0.098);
+  shape.lineTo(0.008, 0.058);
+  shape.lineTo(-0.042, 0.0);
+  shape.lineTo(0.008, -0.058);
+  shape.lineTo(0.008, -0.098);
+  shape.lineTo(-0.068, -0.142);
+  shape.closePath();
+
+  const geo = new THREE.ExtrudeGeometry(shape, {
+    depth: length,
+    bevelEnabled: false,
+    steps: 1,
+  });
+  geo.translate(0, 0, -length * 0.5);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/** Authentic Steel I-Beam / Timber Guardrail Post with Offset Block & Base Flange */
+function createGuardrailPostGeometry(isTimber: boolean): THREE.BufferGeometry {
+  if (isTimber) {
+    const post = new THREE.CylinderGeometry(0.072, 0.082, 0.92, 8);
+    const cap = new THREE.CylinderGeometry(0.062, 0.074, 0.06, 8);
+    cap.translate(0, 0.48, 0);
+    const block = new THREE.BoxGeometry(0.12, 0.18, 0.14);
+    block.translate(0.06, 0.20, 0);
+    return mergeSimpleGeometries([post, cap, block]);
+  }
+  const web = new THREE.BoxGeometry(0.11, 0.90, 0.024);
+  const flangeA = new THREE.BoxGeometry(0.11, 0.90, 0.022);
+  flangeA.translate(0, 0, 0.048);
+  const flangeB = new THREE.BoxGeometry(0.11, 0.90, 0.022);
+  flangeB.translate(0, 0, -0.048);
+  const offsetBlock = new THREE.BoxGeometry(0.12, 0.24, 0.11);
+  offsetBlock.translate(0, 0.19, 0);
+  return mergeSimpleGeometries([web, flangeA, flangeB, offsetBlock]);
+}
+
+/** Battered European Dry-Stone Retaining Wall Segment with Overhanging Coping Slabs & Pilaster Buttress */
+function createStoneWallSegmentGeometry(segLen: number): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  // Trapezoidal battered masonry wall (wider at ground base, tapering gracefully upward)
+  const wallShape = new THREE.Shape();
+  wallShape.moveTo(-0.56, -0.68);
+  wallShape.lineTo(0.56, -0.68);
+  wallShape.lineTo(0.36, 0.66);
+  wallShape.lineTo(-0.38, 0.66);
+  wallShape.closePath();
+  const wallGeo = new THREE.ExtrudeGeometry(wallShape, { depth: segLen + 0.18, bevelEnabled: false });
+  wallGeo.translate(0, 0, -(segLen + 0.18) * 0.5);
+  parts.push(wallGeo);
+
+  // Overhanging beveled stone coping cap slabs
+  const coping = new THREE.BoxGeometry(0.92, 0.15, segLen + 0.20);
+  coping.translate(0, 0.72, 0);
+  parts.push(coping);
+
+  // Rhythmic masonry buttress pilaster at segment joint
+  const buttress = new THREE.BoxGeometry(0.96, 1.32, 0.56);
+  buttress.translate(-0.08, -0.02, 0);
+  parts.push(buttress);
+
+  return mergeSimpleGeometries(parts);
+}
+
+/** Authentic Slanted-Top European Roadside Delineator Guide Post */
+function createDelineatorPostGeometry(): THREE.BufferGeometry {
+  const shape = new THREE.Shape();
+  shape.moveTo(-0.055, -0.48);
+  shape.lineTo(0.055, -0.48);
+  shape.lineTo(0.055, 0.44);
+  shape.lineTo(-0.055, 0.52);
+  shape.closePath();
+  const geo = new THREE.ExtrudeGeometry(shape, { depth: 0.068, bevelEnabled: true, bevelThickness: 0.008, bevelSize: 0.008, bevelSegments: 1 });
+  geo.translate(0, 0, -0.034);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/** Stratified Angular Alpine/Coastal Granite Boulder with Subtle Moss-Tinted Upper Faces */
+function createStratifiedBoulderGeometry(): THREE.BufferGeometry {
+  const geo = new THREE.IcosahedronGeometry(0.94, 2);
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  const colors = new Float32Array(pos.count * 3);
+  for (let i = 0; i < pos.count; i++) {
+    let x = pos.getX(i);
+    let y = pos.getY(i);
+    let z = pos.getZ(i);
+    // Planar bedding fractures & angular alpine crags
+    const strata = Math.sin(y * 5.2 + x * 1.4) * 0.08;
+    const facet =
+      0.82 +
+      0.22 * Math.sin(x * 2.7 + z * 1.9) +
+      0.14 * Math.cos(z * 3.1 - y * 2.2) +
+      strata;
+    x *= facet * 1.18;
+    y *= facet * (y > 0 ? 0.66 : 0.48);
+    z *= facet * 1.05;
+    pos.setXYZ(i, x, y, z);
+
+    // Subtle dark base AO and slight lichen/moss warmth on upper ledges
+    const up = Math.max(0, Math.min(1, (y + 0.55) / 1.15));
+    const moss = smoothstep(0.62, 0.94, up);
+    colors[i * 3] = 0.68 + up * 0.30 - moss * 0.08;
+    colors[i * 3 + 1] = 0.68 + up * 0.30 + moss * 0.04;
+    colors[i * 3 + 2] = 0.68 + up * 0.28 - moss * 0.14;
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   geo.computeVertexNormals();
   return geo;
 }
 
 function createContactShadowTexture(): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
-  canvas.width = 128;
-  canvas.height = 256;
+  canvas.width = 256;
+  canvas.height = 512;
   const ctx = canvas.getContext('2d')!;
-  const grad = ctx.createRadialGradient(64, 128, 8, 64, 128, 62);
-  grad.addColorStop(0, 'rgba(6, 8, 12, 0.56)');
-  grad.addColorStop(0.55, 'rgba(6, 8, 12, 0.24)');
-  grad.addColorStop(1, 'rgba(6, 8, 12, 0.0)');
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 128, 256);
+  ctx.clearRect(0, 0, 256, 512);
+
+  // Soft ambient occlusion halo beneath frame & rider
+  const bodyGrad = ctx.createRadialGradient(128, 256, 14, 128, 256, 118);
+  bodyGrad.addColorStop(0, 'rgba(6, 8, 14, 0.44)');
+  bodyGrad.addColorStop(0.55, 'rgba(6, 8, 14, 0.20)');
+  bodyGrad.addColorStop(1, 'rgba(6, 8, 14, 0.0)');
+  ctx.save();
+  ctx.scale(0.82, 1.55);
+  ctx.fillStyle = bodyGrad;
+  ctx.fillRect(0, 0, 320, 340);
+  ctx.restore();
+
+  // Sharp grounded tire contact shadows under front & rear rubber contact patches
+  for (const ty of [136, 376]) {
+    const tireShadow = ctx.createRadialGradient(128, ty, 3, 128, ty, 38);
+    tireShadow.addColorStop(0, 'rgba(2, 4, 8, 0.78)');
+    tireShadow.addColorStop(0.45, 'rgba(4, 6, 10, 0.36)');
+    tireShadow.addColorStop(1, 'rgba(4, 6, 10, 0.0)');
+    ctx.save();
+    ctx.translate(128, ty);
+    ctx.scale(0.58, 1.85);
+    ctx.fillStyle = tireShadow;
+    ctx.beginPath();
+    ctx.arc(0, 0, 38, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
   return new THREE.CanvasTexture(canvas);
+}
+
+/** Crisp procedural cycling GPS head-unit display texture (watts, cadence & route line) */
+function createGpsComputerScreenTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 192;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#090D16';
+  ctx.fillRect(0, 0, 128, 192);
+  ctx.strokeStyle = '#1E293B';
+  ctx.lineWidth = 4;
+  ctx.strokeRect(4, 4, 120, 184);
+
+  // Header bar
+  ctx.fillStyle = '#E64559';
+  ctx.fillRect(8, 8, 112, 18);
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = '700 11px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('ROAD TT LIVE', 64, 21);
+
+  // Power readout block
+  ctx.fillStyle = '#F8FAFC';
+  ctx.font = '800 34px system-ui, sans-serif';
+  ctx.fillText('285', 64, 66);
+  ctx.fillStyle = '#94A3B8';
+  ctx.font = '600 10px system-ui, sans-serif';
+  ctx.fillText('WATTS', 64, 80);
+
+  // Divider + mini telemetry cells
+  ctx.fillStyle = '#1E293B';
+  ctx.fillRect(10, 90, 108, 2);
+  ctx.fillStyle = '#38BDF8';
+  ctx.font = '700 20px system-ui, sans-serif';
+  ctx.fillText('92', 36, 118);
+  ctx.fillStyle = '#F59E0B';
+  ctx.fillText('41.2', 92, 118);
+  ctx.fillStyle = '#64748B';
+  ctx.font = '600 9px system-ui, sans-serif';
+  ctx.fillText('RPM', 36, 130);
+  ctx.fillText('KM/H', 92, 130);
+
+  // Mini elevation ribbon
+  ctx.fillStyle = 'rgba(16, 185, 129, 0.22)';
+  ctx.beginPath();
+  ctx.moveTo(12, 178);
+  ctx.lineTo(12, 162);
+  ctx.lineTo(42, 152);
+  ctx.lineTo(74, 158);
+  ctx.lineTo(116, 144);
+  ctx.lineTo(116, 178);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = '#34D399';
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  ctx.moveTo(12, 162);
+  ctx.lineTo(42, 152);
+  ctx.lineTo(74, 158);
+  ctx.lineTo(116, 144);
+  ctx.stroke();
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
 }
 
 function createBannerTexture(accentHex: number, text: string): THREE.CanvasTexture {
@@ -1648,10 +2492,12 @@ function createAtmosphericSkyDome(palette: WorldPalette): {
         sky = mix(sky, uZenith, smoothstep(0.18, 0.88, h));
 
         float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
-        sky += uSunColor * pow(sunDot, 7.0) * 0.24;
-        sky += uSunColor * pow(sunDot, 64.0) * 0.45;
+        // Atmospheric Mie forward scattering + subtle warm horizon aerial perspective
+        float horizonGlow = pow(1.0 - h, 3.8);
+        sky += uSunColor * pow(sunDot, 5.5) * (0.20 + 0.16 * horizonGlow);
+        sky += uSunColor * pow(sunDot, 56.0) * 0.48;
         float disc = smoothstep(0.9985, 0.9994, sunDot);
-        sky = mix(sky, uSunColor * 1.4, disc);
+        sky = mix(sky, uSunColor * 1.42, disc);
 
         if (dir.y > 0.04) {
           vec2 uv = dir.xz / (dir.y + 0.18) * 1.1;
@@ -1660,9 +2506,11 @@ function createAtmosphericSkyDome(palette: WorldPalette): {
           float n2 = fbm(uv * 2.1 - vec2(uTime * 0.005, 0.0));
           float density = smoothstep(1.0 - uCloudCoverage, 0.92, n1 * 0.72 + n2 * 0.28);
           float horizonFade = smoothstep(0.04, 0.25, dir.y);
-          float cloudAlpha = density * horizonFade * 0.72;
-          float shade = smoothstep(0.32, 0.78, n1 + 0.15);
-          vec3 cloudCol = mix(uCloudShadow, uCloudLit, shade);
+          float cloudAlpha = density * horizonFade * 0.74;
+          float shade = smoothstep(0.30, 0.78, n1 + 0.14);
+          // Sunlit silver-lining rim boost on clouds near the solar direction
+          float silverLining = pow(sunDot, 12.0) * (1.0 - density * 0.55) * 0.42;
+          vec3 cloudCol = mix(uCloudShadow, uCloudLit, shade) + uSunColor * silverLining;
           sky = mix(sky, cloudCol, cloudAlpha);
         }
 
@@ -1757,7 +2605,7 @@ function createAnimatedOcean(palette: WorldPalette): {
   return { mesh, material };
 }
 
-/** Pro-grade TT cyclist + carbon time trial bike rig facing -Z */
+/** Realistic WorldTour Pro Road Race Bike + Human Cyclist Rig facing -Z */
 function createCyclistRig(options: {
   isGhost: boolean;
   frameColor: number;
@@ -1769,6 +2617,7 @@ function createCyclistRig(options: {
   carbonBump?: THREE.CanvasTexture;
   skinBump?: THREE.CanvasTexture;
   contactShadowMap?: THREE.CanvasTexture;
+  gpsScreenMap?: THREE.CanvasTexture;
 }): CyclistRig {
   const {
     isGhost,
@@ -1781,6 +2630,7 @@ function createCyclistRig(options: {
     carbonBump,
     skinBump,
     contactShadowMap,
+    gpsScreenMap,
   } = options;
 
   const root = new THREE.Group();
@@ -1791,11 +2641,11 @@ function createCyclistRig(options: {
       map: contactShadowMap,
       transparent: true,
       depthWrite: false,
-      opacity: isGhost ? 0.25 : 0.78,
+      opacity: isGhost ? 0.24 : 0.84,
     });
-    const shadowPlane = new THREE.Mesh(new THREE.PlaneGeometry(0.95, 2.05), shadowMat);
+    const shadowPlane = new THREE.Mesh(new THREE.PlaneGeometry(0.92, 1.98), shadowMat);
     shadowPlane.rotation.x = -Math.PI / 2;
-    shadowPlane.position.set(0, 0.015, -0.02);
+    shadowPlane.position.set(0, 0.014, -0.03);
     root.add(shadowPlane);
   }
 
@@ -1817,12 +2667,12 @@ function createCyclistRig(options: {
     : new THREE.MeshPhysicalMaterial({
         map: carbonMap ?? null,
         bumpMap: carbonBump ?? null,
-        bumpScale: 0.004,
+        bumpScale: 0.0035,
         color: carbonMap ? 0xffffff : frameColor,
-        roughness: 0.22,
-        metalness: 0.28,
-        clearcoat: 0.94,
-        clearcoatRoughness: 0.11,
+        roughness: 0.19,
+        metalness: 0.26,
+        clearcoat: 0.96,
+        clearcoatRoughness: 0.09,
       });
 
   const matteCarbonMat = isGhost
@@ -1830,9 +2680,9 @@ function createCyclistRig(options: {
     : new THREE.MeshPhysicalMaterial({
         map: carbonMap ?? null,
         bumpMap: carbonBump ?? null,
-        bumpScale: 0.003,
+        bumpScale: 0.0028,
         color: carbonMap ? 0xd2d7e0 : 0x161922,
-        roughness: 0.38,
+        roughness: 0.36,
         metalness: 0.22,
         clearcoat: 0.35,
         clearcoatRoughness: 0.32,
@@ -1857,7 +2707,7 @@ function createCyclistRig(options: {
   const metalMat = isGhost
     ? carbonMat
     : new THREE.MeshStandardMaterial({
-        color: 0xd8e0ea,
+        color: 0xdbe3ed,
         roughness: 0.18,
         metalness: 0.94,
       });
@@ -1873,9 +2723,18 @@ function createCyclistRig(options: {
   const tireMat = isGhost
     ? carbonMat
     : new THREE.MeshStandardMaterial({
-        color: 0x13151a,
+        color: 0x14161b,
         roughness: 0.88,
         metalness: 0.03,
+      });
+
+  // Realistic cotton tan-wall road racing tire sidewall
+  const tanWallMat = isGhost
+    ? carbonMat
+    : new THREE.MeshStandardMaterial({
+        color: 0xb68a58,
+        roughness: 0.84,
+        metalness: 0.02,
       });
 
   const tapeMat = isGhost
@@ -1888,289 +2747,525 @@ function createCyclistRig(options: {
         bumpScale: 0.008,
       });
 
-  const padMat = isGhost
+  const hoodRubberMat = isGhost
     ? carbonMat
     : new THREE.MeshStandardMaterial({
-        color: 0x1b1e26,
-        roughness: 0.92,
-        metalness: 0.02,
+        color: 0x1b1e25,
+        roughness: 0.90,
+        metalness: 0.03,
       });
 
-  const visorMat = isGhost
-    ? accentMat
+  const bottleMat = isGhost
+    ? carbonMat
     : new THREE.MeshPhysicalMaterial({
-        color: 0x0b1020,
-        roughness: 0.04,
-        metalness: 0.90,
-        clearcoat: 1.0,
-        clearcoatRoughness: 0.03,
-        iridescence: 0.95,
-        iridescenceIOR: 1.38,
-        iridescenceThicknessRange: [180, 480],
-        envMapIntensity: 1.35,
+        color: 0xeff2f6,
+        roughness: 0.34,
+        metalness: 0.02,
+        clearcoat: 0.45,
+        clearcoatRoughness: 0.28,
       });
 
   const wheelRadius = 0.34;
-  const rearAxle = new THREE.Vector3(0, wheelRadius, 0.47);
-  const bbPos = new THREE.Vector3(0, 0.29, 0.06);
-  const frontAxle = new THREE.Vector3(0, wheelRadius, -0.54);
-  const seatCluster = new THREE.Vector3(0, 0.80, 0.20);
-  const saddleTop = new THREE.Vector3(0, 0.96, 0.22);
-  const headTubeTop = new THREE.Vector3(0, 0.86, -0.44);
-  const headTubeBot = new THREE.Vector3(0, 0.67, -0.49);
+  const rearAxle = new THREE.Vector3(0, wheelRadius, 0.470);
+  const bbPos = new THREE.Vector3(0, 0.282, 0.060);
+  const frontAxle = new THREE.Vector3(0, wheelRadius, -0.528);
+  // True modern WorldTour compact race frame (size 56cm: low sloping top tube, ~22cm exposed aero seatpost, 130mm aero head tube)
+  const seatCluster = new THREE.Vector3(0, 0.720, 0.160);
+  const saddleTop = new THREE.Vector3(0, 0.942, 0.210);
+  const headTubeBot = new THREE.Vector3(0, 0.706, -0.436);
+  const headTubeTop = new THREE.Vector3(0, 0.830, -0.398);
 
-  const addAeroTube = (
+  const addRoadTube = (
+    parent: THREE.Object3D,
     p1: THREE.Vector3,
     p2: THREE.Vector3,
     rx: number,
     rz: number,
-    mat: THREE.Material
+    mat: THREE.Material,
+    rxEnd?: number,
+    rzEnd?: number
   ) => {
     const dir = new THREE.Vector3().subVectors(p2, p1);
     const len = dir.length();
-    const geo = new THREE.CylinderGeometry(1, 1, len, 12);
-    geo.scale(rx, 1, rz);
+    const rBot = 1;
+    const rTop = rxEnd !== undefined ? rxEnd / Math.max(0.001, rx) : 1;
+    const geo = new THREE.CylinderGeometry(rTop, rBot, len, 14);
+    const zRatioTop = rzEnd !== undefined ? rzEnd / Math.max(0.001, rz) : rTop;
+    if (Math.abs(zRatioTop - rTop) > 0.01) {
+      const pos = geo.attributes.position as THREE.BufferAttribute;
+      for (let i = 0; i < pos.count; i++) {
+        const t = pos.getY(i) / Math.max(0.001, len) + 0.5; // 0 at p1, 1 at p2
+        const sx = rx + ((rxEnd ?? rx) - rx) * t;
+        const sz = rz + ((rzEnd ?? rz) - rz) * t;
+        const curR = rBot + (rTop - rBot) * t || 1;
+        pos.setX(i, (pos.getX(i) / curR) * sx);
+        pos.setZ(i, (pos.getZ(i) / curR) * sz);
+      }
+      geo.computeVertexNormals();
+    } else {
+      geo.scale(rx, 1, rz);
+    }
     const mesh = new THREE.Mesh(geo, mat);
     mesh.position.copy(p1).add(p2).multiplyScalar(0.5);
     mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
     if (!isGhost) mesh.castShadow = true;
-    bikeTiltGroup.add(mesh);
+    parent.add(mesh);
     return mesh;
   };
 
-  addAeroTube(bbPos, headTubeBot, 0.022, 0.044, carbonMat);
-  addAeroTube(seatCluster, headTubeTop, 0.017, 0.032, carbonMat);
-  addAeroTube(bbPos, seatCluster, 0.018, 0.036, carbonMat);
-  addAeroTube(headTubeBot, headTubeTop, 0.022, 0.038, carbonMat);
+  // Current WorldTour Aero-Allrounder Carbon Race Frame (Tarmac SL8 / Cervélo S5 / Madone Gen 8 silhouette):
+  // Tapered oversized Kammtail down tube, sleek slim sloping top tube, D-shaped aero seat tube, deep sculpted aero head tube
+  addRoadTube(bikeTiltGroup, bbPos, headTubeBot, 0.024, 0.036, carbonMat, 0.019, 0.031);
+  addRoadTube(bikeTiltGroup, seatCluster, headTubeTop, 0.013, 0.017, carbonMat, 0.017, 0.025);
+  addRoadTube(bikeTiltGroup, bbPos, seatCluster, 0.019, 0.028, carbonMat, 0.014, 0.021);
+  addRoadTube(bikeTiltGroup, headTubeBot, headTubeTop, 0.021, 0.034, carbonMat, 0.019, 0.029);
 
-  // Dynamic height-adjustable aero seatpost (unit height scaled cleanly to match rider leg length)
+  // Sculpted oversized BB shell junction & flush integrated seatpost clamp collar
+  const bbShell = new THREE.Mesh(new THREE.CylinderGeometry(0.030, 0.030, 0.078, 16), carbonMat);
+  bbShell.rotation.z = Math.PI / 2;
+  bbShell.position.copy(bbPos);
+  bikeTiltGroup.add(bbShell);
+
+  const seatTubeAxis = new THREE.Vector3().subVectors(seatCluster, bbPos).normalize();
+  const seatClamp = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.018, 0.022, 14), darkAlloyMat);
+  seatClamp.scale.set(0.92, 1, 1.38);
+  seatClamp.position.copy(seatCluster);
+  seatClamp.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), seatTubeAxis);
+  bikeTiltGroup.add(seatClamp);
+
+  // Crisp team accent stripe along the sleek sloping top tube & lower down tube
+  if (!isGhost) {
+    const ttAccentStart = seatCluster.clone().lerp(headTubeTop, 0.42);
+    const ttAccentEnd = seatCluster.clone().lerp(headTubeTop, 0.86);
+    ttAccentStart.y += 0.004;
+    ttAccentEnd.y += 0.004;
+    addRoadTube(bikeTiltGroup, ttAccentStart, ttAccentEnd, 0.0155, 0.009, accentMat, 0.0175, 0.010);
+  }
+
+  // Dynamic height-adjustable D-shaped aero carbon road seatpost (sleek ~22cm exposed pro extension)
   const seatpostGeo = new THREE.CylinderGeometry(1, 1, 1, 12);
-  seatpostGeo.scale(0.013, 1, 0.028);
+  seatpostGeo.scale(0.0115, 1, 0.0185);
   const seatpostMesh = new THREE.Mesh(seatpostGeo, matteCarbonMat);
   if (!isGhost) seatpostMesh.castShadow = true;
   bikeTiltGroup.add(seatpostMesh);
 
+  // Integrated aero fork crown fairing bridging head tube cleanly into bladed fork legs
+  const forkCrown = new THREE.Mesh(new THREE.BoxGeometry(0.048, 0.034, 0.056), carbonMat);
+  forkCrown.position.set(0, headTubeBot.y - 0.004, headTubeBot.z - 0.006);
+  forkCrown.rotation.x = 0.28;
+  bikeTiltGroup.add(forkCrown);
+
+  const droppedStayJoinY = seatCluster.y - 0.125;
+  const droppedStayJoinZ = bbPos.z + (seatCluster.z - bbPos.z) * ((droppedStayJoinY - bbPos.y) / (seatCluster.y - bbPos.y));
+
   for (const side of [-1, 1]) {
     const dropOut = new THREE.Vector3(side * 0.068, rearAxle.y, rearAxle.z);
-    addAeroTube(new THREE.Vector3(side * 0.03, bbPos.y, bbPos.z), dropOut, 0.010, 0.018, carbonMat);
-    addAeroTube(new THREE.Vector3(side * 0.018, seatCluster.y - 0.14, seatCluster.z), dropOut, 0.008, 0.014, carbonMat);
-    addAeroTube(
-      new THREE.Vector3(side * 0.024, headTubeBot.y, headTubeBot.z),
-      new THREE.Vector3(side * 0.052, frontAxle.y, frontAxle.z),
+    // Chunky tapered aero chainstays & razor-thin dropped aero seatstays
+    addRoadTube(
+      bikeTiltGroup,
+      new THREE.Vector3(side * 0.032, bbPos.y, bbPos.z),
+      dropOut,
+      0.011,
+      0.020,
+      carbonMat,
+      0.007,
+      0.011
+    );
+    addRoadTube(
+      bikeTiltGroup,
+      new THREE.Vector3(side * 0.014, droppedStayJoinY, droppedStayJoinZ),
+      dropOut,
+      0.006,
       0.009,
-      0.026,
-      carbonMat
+      carbonMat,
+      0.0055,
+      0.0085
+    );
+    // Deep bladed tapered carbon road fork legs
+    addRoadTube(
+      bikeTiltGroup,
+      new THREE.Vector3(side * 0.022, headTubeBot.y - 0.006, headTubeBot.z - 0.005),
+      new THREE.Vector3(side * 0.050, frontAxle.y, frontAxle.z),
+      0.0085,
+      0.025,
+      carbonMat,
+      0.0065,
+      0.016
     );
   }
 
+  // Modern Hydraulic Flat-Mount Disc Brake Rotors & Calipers (left side, front & rear)
   if (!isGhost) {
-    // Aero frame hydration bottle + nozzle
-    const bottle = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.19, 0.088), matteCarbonMat);
-    bottle.position.set(0, 0.49, -0.15);
-    bottle.rotation.x = 0.72;
-    bikeTiltGroup.add(bottle);
-
-    const bottleNozzle = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.011, 0.024, 10), accentMat);
-    bottleNozzle.position.set(0, 0.585, -0.215);
-    bottleNozzle.rotation.x = 0.72;
-    bikeTiltGroup.add(bottleNozzle);
+    const addDiscBrake = (axle: THREE.Vector3, rotorR: number, caliperOffsetY: number, caliperOffsetZ: number) => {
+      const rotor = new THREE.Mesh(new THREE.RingGeometry(rotorR * 0.56, rotorR, 24), metalMat);
+      rotor.rotation.y = Math.PI / 2;
+      rotor.position.set(-0.044, axle.y, axle.z);
+      bikeTiltGroup.add(rotor);
+      const rotorSpider = new THREE.Mesh(new THREE.CylinderGeometry(rotorR * 0.58, rotorR * 0.58, 0.003, 12), darkAlloyMat);
+      rotorSpider.rotation.z = Math.PI / 2;
+      rotorSpider.position.set(-0.044, axle.y, axle.z);
+      bikeTiltGroup.add(rotorSpider);
+      const caliper = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.034, 0.042), darkAlloyMat);
+      caliper.position.set(-0.046, axle.y + caliperOffsetY, axle.z + caliperOffsetZ);
+      bikeTiltGroup.add(caliper);
+    };
+    addDiscBrake(frontAxle, 0.080, 0.054, 0.044);
+    addDiscBrake(rearAxle, 0.072, 0.036, -0.052);
   }
 
-  // Sculpted ergonomic TT split-nose carbon saddle (replaces boxy primitive)
-  const saddleGeo = new THREE.SphereGeometry(0.072, 16, 12);
-  saddleGeo.scale(0.95, 0.25, 1.85);
-  const saddleMesh = new THREE.Mesh(saddleGeo, padMat);
+  // Dual Realistic Round Pro Road Hydration Bottles + Carbon Cages (flush & parallel to Down Tube + Seat Tube)
+  if (!isGhost) {
+    const addBidonOnTube = (
+      pStart: THREE.Vector3,
+      pEnd: THREE.Vector3,
+      tAlong: number,
+      normalSign: 1 | -1,
+      tubeRadius: number
+    ) => {
+      const axis = new THREE.Vector3().subVectors(pEnd, pStart);
+      const unitAxis = axis.clone().normalize();
+      // Normal in YZ plane pointing into the main front triangle (+Y/+Z for down tube, +Y/-Z for seat tube)
+      const normal = new THREE.Vector3(0, -unitAxis.z * normalSign, unitAxis.y * normalSign).normalize();
+      const bottleRadius = 0.033;
+      const mountPos = new THREE.Vector3()
+        .copy(pStart)
+        .addScaledVector(axis, tAlong)
+        .addScaledVector(normal, tubeRadius + bottleRadius + 0.002);
+
+      const bg = new THREE.Group();
+      bg.position.copy(mountPos);
+      // Exact right-handed pitch around +X so bottle +Y (cap/valve) aligns seamlessly with unitAxis
+      bg.rotation.x = Math.atan2(unitAxis.z, unitAxis.y);
+
+      const body = new THREE.Mesh(new THREE.CylinderGeometry(bottleRadius, 0.032, 0.158, 16), bottleMat);
+      bg.add(body);
+      const collar = new THREE.Mesh(new THREE.CylinderGeometry(0.029, bottleRadius, 0.020, 16), accentMat);
+      collar.position.y = 0.085;
+      bg.add(collar);
+      const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.029, 0.018, 14), darkAlloyMat);
+      cap.position.y = 0.102;
+      bg.add(cap);
+      const valve = new THREE.Mesh(new THREE.CylinderGeometry(0.007, 0.009, 0.015, 10), bottleMat);
+      valve.position.y = 0.118;
+      bg.add(valve);
+
+      // Carbon bottle cage wrap + mounting spine touching the frame tube
+      const cage = new THREE.Mesh(new THREE.TorusGeometry(0.035, 0.0032, 6, 18), matteCarbonMat);
+      cage.rotation.x = Math.PI / 2;
+      cage.position.y = -0.02;
+      bg.add(cage);
+      const cageSpine = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.130, 0.008), matteCarbonMat);
+      cageSpine.position.set(0, -0.018, -normalSign * (bottleRadius + 0.003));
+      bg.add(cageSpine);
+      const cageLip = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.006, 0.042), matteCarbonMat);
+      cageLip.position.set(0, -0.082, -normalSign * 0.016);
+      bg.add(cageLip);
+
+      bikeTiltGroup.add(bg);
+    };
+
+    // Down-tube front bottle (sloping up-forward toward head tube, sitting cleanly atop down tube)
+    addBidonOnTube(bbPos, headTubeBot, 0.42, 1, 0.031);
+    // Seat-tube rear bottle (sloping up-backward along seat tube, sitting cleanly in front of seat tube)
+    addBidonOnTube(bbPos, seatCluster, 0.48, -1, 0.023);
+  }
+
+  // Sculpted Modern Short-Nose Pro Road Saddle + Carbon Rails
+  const saddleGeo = new THREE.SphereGeometry(0.068, 18, 12);
+  saddleGeo.scale(0.92, 0.20, 1.84);
+  const saddleMesh = new THREE.Mesh(saddleGeo, hoodRubberMat);
   saddleMesh.position.set(0, saddleTop.y - 0.008, saddleTop.z - 0.01);
   if (!isGhost) saddleMesh.castShadow = true;
   bikeTiltGroup.add(saddleMesh);
 
   if (!isGhost) {
+    // Twin subtle carbon saddle rails underneath
+    for (const rx of [-0.022, 0.022]) {
+      const rail = new THREE.Mesh(new THREE.CylinderGeometry(0.0032, 0.0032, 0.125, 6), metalMat);
+      rail.rotation.x = Math.PI / 2;
+      rail.position.set(rx, -0.020, 0.004);
+      saddleMesh.add(rail);
+    }
+
+    // Compact aero daytime LED rear light clipped to the exposed D-shaped seatpost
     const tailLight = new THREE.Mesh(
-      new THREE.BoxGeometry(0.018, 0.042, 0.014),
+      new THREE.BoxGeometry(0.015, 0.036, 0.011),
       new THREE.MeshStandardMaterial({
         color: 0xff2233,
         emissive: 0xff1122,
-        emissiveIntensity: 2.6,
+        emissiveIntensity: 2.4,
       })
     );
-    tailLight.position.set(0, 0.87, 0.245);
+    tailLight.position.set(0, 0.785, 0.194);
     bikeTiltGroup.add(tailLight);
   }
 
-  // First-Person TT Aero Cockpit & Live 3D Handlebar Bike Computer
-  addAeroTube(headTubeTop, new THREE.Vector3(0, 0.915, -0.53), 0.022, 0.028, matteCarbonMat);
-  const topCap = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.024, 0.014, 16), darkAlloyMat);
-  topCap.position.set(0, 0.895, -0.44);
-  bikeTiltGroup.add(topCap);
+  // --------------------------------------------------------------------------
+  // SLAMMED PRO WORLDTOUR ONE-PIECE AERO ROAD COCKPIT + STI HOODS + GPS COMPUTER
+  // Authentic ~7 cm pro saddle-to-bar drop, placed inside cockpitGroup for height fit!
+  // --------------------------------------------------------------------------
+  const cockpitGroup = new THREE.Group();
+  bikeTiltGroup.add(cockpitGroup);
 
-  const basebar = new THREE.Mesh(new THREE.BoxGeometry(0.41, 0.022, 0.056), matteCarbonMat);
-  basebar.position.set(0, 0.925, -0.535);
-  bikeTiltGroup.add(basebar);
+  // Slammed integrated aero headset spacers + horizontal -6° 115mm carbon race stem
+  const headTubeDir = new THREE.Vector3().subVectors(headTubeTop, headTubeBot).normalize();
+  const spacerBase = headTubeTop.clone().addScaledVector(headTubeDir, -0.028);
+  const stemRear = headTubeTop.clone().addScaledVector(headTubeDir, 0.022);
+  const stemClamp = new THREE.Vector3(0, 0.868, -0.494);
 
-  const barAccent = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.006, 0.008), accentMat);
-  barAccent.position.set(0, 0.934, -0.562);
-  bikeTiltGroup.add(barAccent);
+  addRoadTube(cockpitGroup, spacerBase, stemRear, 0.0185, 0.024, matteCarbonMat);
+  const topCap = new THREE.Mesh(new THREE.CylinderGeometry(0.0185, 0.0195, 0.012, 16), darkAlloyMat);
+  topCap.position.copy(stemRear).addScaledVector(headTubeDir, 0.007);
+  topCap.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), headTubeDir);
+  cockpitGroup.add(topCap);
 
+  addRoadTube(cockpitGroup, stemRear, stemClamp, 0.016, 0.021, matteCarbonMat, 0.017, 0.019);
+
+  const stemFaceplate = new THREE.Mesh(new THREE.BoxGeometry(0.044, 0.030, 0.026), darkAlloyMat);
+  stemFaceplate.position.copy(stemClamp);
+  cockpitGroup.add(stemFaceplate);
+
+  // Compact 39 cm pro aero-flattened carbon road top bar (modern narrow pro width)
+  // Built around local origin before non-uniform aero scaling so it sits dead-center on stemClamp & joins both drops!
+  const topBarCurve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(-0.186, 0, 0),
+    new THREE.Vector3(-0.098, 0.001, -0.004),
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Vector3(0.098, 0.001, -0.004),
+    new THREE.Vector3(0.186, 0, 0),
+  ]);
+  const topBarGeo = new THREE.TubeGeometry(topBarCurve, 22, 0.014, 10, false);
+  topBarGeo.scale(1, 0.72, 1.24);
+  const topBarMesh = new THREE.Mesh(topBarGeo, matteCarbonMat);
+  topBarMesh.position.copy(stemClamp);
+  if (!isGhost) topBarMesh.castShadow = true;
+  cockpitGroup.add(topBarMesh);
+
+  // Left & right compact ergonomic pro road drops + STI brake/shift hoods + curved carbon levers
   for (const side of [-1, 1]) {
-    const hornCurve = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(side * 0.20, 0.925, -0.535),
-      new THREE.Vector3(side * 0.215, 0.93, -0.59),
-      new THREE.Vector3(side * 0.212, 0.942, -0.66),
+    const dropCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(side * 0.184, 0.868, -0.494),
+      new THREE.Vector3(side * 0.193, 0.870, -0.548),
+      new THREE.Vector3(side * 0.195, 0.834, -0.588),
+      new THREE.Vector3(side * 0.194, 0.768, -0.574),
+      new THREE.Vector3(side * 0.193, 0.742, -0.518),
+      new THREE.Vector3(side * 0.192, 0.740, -0.466),
     ]);
-    bikeTiltGroup.add(new THREE.Mesh(new THREE.TubeGeometry(hornCurve, 12, 0.0135, 10, false), tapeMat));
+    const dropMesh = new THREE.Mesh(new THREE.TubeGeometry(dropCurve, 24, 0.013, 10, false), tapeMat);
+    if (!isGhost) dropMesh.castShadow = true;
+    cockpitGroup.add(dropMesh);
 
-    const lever = new THREE.Mesh(new THREE.BoxGeometry(0.009, 0.068, 0.016), darkAlloyMat);
-    lever.position.set(side * 0.212, 0.905, -0.655);
-    lever.rotation.x = 0.28;
-    bikeTiltGroup.add(lever);
+    // Bar-end plug
+    const plug = new THREE.Mesh(new THREE.CylinderGeometry(0.0128, 0.0128, 0.008, 10), darkAlloyMat);
+    plug.rotation.x = Math.PI / 2;
+    plug.position.set(side * 0.192, 0.740, -0.464);
+    cockpitGroup.add(plug);
 
-    const riser = new THREE.Mesh(new THREE.BoxGeometry(0.028, 0.042, 0.046), darkAlloyMat);
-    riser.position.set(side * 0.105, 0.946, -0.505);
-    bikeTiltGroup.add(riser);
+    // Sleek ergonomic hydraulic STI brake/shift hood body & raised palm horn (aligned with rider wrist/hand IK)
+    const hoodBody = new THREE.Mesh(new THREE.BoxGeometry(0.028, 0.042, 0.070), hoodRubberMat);
+    hoodBody.position.set(side * 0.193, 0.888, -0.562);
+    hoodBody.rotation.x = -0.14;
+    cockpitGroup.add(hoodBody);
 
-    const cupShell = new THREE.Mesh(new THREE.BoxGeometry(0.088, 0.016, 0.105), matteCarbonMat);
-    cupShell.position.set(side * 0.105, 0.968, -0.495);
-    bikeTiltGroup.add(cupShell);
+    const hoodHorn = new THREE.Mesh(new THREE.CylinderGeometry(0.0135, 0.0155, 0.054, 12), hoodRubberMat);
+    hoodHorn.position.set(side * 0.193, 0.922, -0.590);
+    hoodHorn.rotation.x = -0.22;
+    cockpitGroup.add(hoodHorn);
 
-    const cupPad = new THREE.Mesh(new THREE.BoxGeometry(0.082, 0.012, 0.098), padMat);
-    cupPad.position.set(side * 0.105, 0.978, -0.495);
-    bikeTiltGroup.add(cupPad);
+    const hoodCap = new THREE.Mesh(new THREE.SphereGeometry(0.014, 10, 10), darkAlloyMat);
+    hoodCap.position.set(side * 0.193, 0.948, -0.596);
+    cockpitGroup.add(hoodCap);
 
-    const extBackCurve = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(side * 0.095, 0.955, -0.48),
-      new THREE.Vector3(side * 0.092, 0.962, -0.61),
-      new THREE.Vector3(side * 0.086, 0.985, -0.71),
+    // Sculpted curved carbon brake/shift lever blade
+    const leverCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(side * 0.193, 0.890, -0.596),
+      new THREE.Vector3(side * 0.196, 0.838, -0.612),
+      new THREE.Vector3(side * 0.194, 0.782, -0.604),
     ]);
-    bikeTiltGroup.add(new THREE.Mesh(new THREE.TubeGeometry(extBackCurve, 14, 0.0115, 10, false), matteCarbonMat));
+    cockpitGroup.add(new THREE.Mesh(new THREE.TubeGeometry(leverCurve, 10, 0.0052, 7, false), matteCarbonMat));
+  }
 
-    const extGripCurve = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(side * 0.086, 0.985, -0.705),
-      new THREE.Vector3(side * 0.080, 1.012, -0.79),
-      new THREE.Vector3(side * 0.076, 1.032, -0.845),
-    ]);
-    bikeTiltGroup.add(new THREE.Mesh(new THREE.TubeGeometry(extGripCurve, 12, 0.0135, 10, false), tapeMat));
+  // Flush integrated out-front cycling GPS computer mount + live glowing mini display
+  if (!isGhost) {
+    addRoadTube(
+      cockpitGroup,
+      new THREE.Vector3(0, 0.868, -0.500),
+      new THREE.Vector3(0, 0.874, -0.580),
+      0.008,
+      0.005,
+      darkAlloyMat
+    );
+    const gpsBody = new THREE.Mesh(new THREE.BoxGeometry(0.048, 0.011, 0.076), darkAlloyMat);
+    gpsBody.position.set(0, 0.880, -0.584);
+    gpsBody.rotation.x = 0.18;
+    cockpitGroup.add(gpsBody);
 
-    const shiftPod = new THREE.Mesh(new THREE.CylinderGeometry(0.0125, 0.0135, 0.026, 10), darkAlloyMat);
-    shiftPod.position.set(side * 0.075, 1.036, -0.856);
-    shiftPod.rotation.x = Math.PI * 0.42;
-    bikeTiltGroup.add(shiftPod);
-
-    if (!isGhost) {
-      const shiftButton = new THREE.Mesh(new THREE.SphereGeometry(0.006, 8, 8), accentMat);
-      shiftButton.position.set(side * 0.075, 1.044, -0.864);
-      bikeTiltGroup.add(shiftButton);
+    if (gpsScreenMap) {
+      const gpsScreenMat = new THREE.MeshStandardMaterial({
+        map: gpsScreenMap,
+        emissiveMap: gpsScreenMap,
+        emissive: 0xffffff,
+        emissiveIntensity: 0.48,
+        roughness: 0.16,
+        metalness: 0.08,
+      });
+      const gpsScreen = new THREE.Mesh(new THREE.PlaneGeometry(0.040, 0.066), gpsScreenMat);
+      gpsScreen.rotation.x = -Math.PI / 2 + 0.18;
+      gpsScreen.position.set(0, 0.887, -0.584);
+      cockpitGroup.add(gpsScreen);
     }
   }
 
-  // Clean low-profile aero bar bridge (shown on bike in Chase / Broadcast views; entire bike hidden in 1st-Person POV)
-  const mountBridge = new THREE.Mesh(new THREE.BoxGeometry(0.17, 0.010, 0.022), darkAlloyMat);
-  mountBridge.position.set(0, 0.968, -0.64);
-  bikeTiltGroup.add(mountBridge);
-
-  // Deep-Section Carbon TT Wheels
-  const createWheel = (isRearDisc: boolean): THREE.Group => {
+  // Matched 50mm Mid-Deep Spoked Carbon Road Wheelset (Front & Rear — NO solid TT rear disc!)
+  const createRoadWheel = (isRear: boolean): THREE.Group => {
     const wg = new THREE.Group();
-    const tire = new THREE.Mesh(new THREE.TorusGeometry(wheelRadius, 0.016, 12, 40), tireMat);
+
+    // 28mm slick road racing tire + classic tan-wall cotton sidewall ring
+    const tire = new THREE.Mesh(new THREE.TorusGeometry(wheelRadius, 0.0155, 14, 48), tireMat);
     tire.rotation.y = Math.PI / 2;
     if (!isGhost) tire.castShadow = true;
     wg.add(tire);
 
+    if (!isGhost) {
+      const tanWall = new THREE.Mesh(new THREE.TorusGeometry(wheelRadius - 0.011, 0.0088, 10, 48), tanWallMat);
+      tanWall.rotation.y = Math.PI / 2;
+      wg.add(tanWall);
+    }
+
+    // 50mm mid-deep carbon aero road rim
     const rim = new THREE.Mesh(
-      new THREE.TorusGeometry(wheelRadius - 0.036, 0.022, 10, 40),
+      new THREE.TorusGeometry(wheelRadius - 0.032, 0.0175, 12, 48),
       matteCarbonMat
     );
     rim.rotation.y = Math.PI / 2;
     wg.add(rim);
 
+    // Subtle pro wheel decals
     for (let k = 0; k < 3; k++) {
       const ang = (k / 3) * Math.PI * 2;
-      const decal = new THREE.Mesh(new THREE.BoxGeometry(0.025, 0.024, 0.08), accentMat);
-      decal.position.set(0, Math.cos(ang) * (wheelRadius - 0.04), Math.sin(ang) * (wheelRadius - 0.04));
+      const decal = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.016, 0.062), accentMat);
+      decal.position.set(0, Math.cos(ang) * (wheelRadius - 0.034), Math.sin(ang) * (wheelRadius - 0.034));
       decal.rotation.x = ang;
       wg.add(decal);
     }
 
-    if (isRearDisc) {
-      const disc = new THREE.Mesh(
-        new THREE.CylinderGeometry(wheelRadius - 0.048, wheelRadius - 0.048, 0.022, 32),
-        matteCarbonMat
+    // 16 slender straight-pull bladed spokes (both front & rear!)
+    const spokeCount = isGhost ? 10 : 16;
+    for (let s = 0; s < spokeCount; s++) {
+      const ang = (s / spokeCount) * Math.PI * 2;
+      const spoke = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.0014, 0.0014, wheelRadius * 1.76, 4),
+        metalMat
       );
-      disc.rotation.z = Math.PI / 2;
-      wg.add(disc);
-    } else {
-      for (let s = 0; s < 12; s++) {
-        const ang = (s / 12) * Math.PI * 2;
-        const spoke = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.0018, 0.0018, wheelRadius * 1.72, 4),
-          metalMat
-        );
-        spoke.rotation.x = ang;
-        wg.add(spoke);
-      }
-      const rotor = new THREE.Mesh(new THREE.CylinderGeometry(0.076, 0.076, 0.004, 20), metalMat);
-      rotor.rotation.z = Math.PI / 2;
-      rotor.position.x = -0.028;
-      wg.add(rotor);
+      spoke.rotation.x = ang;
+      wg.add(spoke);
     }
 
-    const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.022, 0.092, 12), darkAlloyMat);
+    // Presta valve stem
+    if (!isGhost) {
+      const valve = new THREE.Mesh(new THREE.CylinderGeometry(0.0022, 0.0022, 0.032, 6), metalMat);
+      valve.position.set(0, wheelRadius - 0.060, 0);
+      wg.add(valve);
+    }
+
+    // Center-lock disc brake rotor (160mm front, 140mm rear)
+    const rotorRadius = isRear ? 0.068 : 0.076;
+    const rotor = new THREE.Mesh(new THREE.CylinderGeometry(rotorRadius, rotorRadius, 0.0032, 24), metalMat);
+    rotor.rotation.z = Math.PI / 2;
+    rotor.position.x = -0.028;
+    wg.add(rotor);
+
+    const rotorSpider = new THREE.Mesh(
+      new THREE.CylinderGeometry(rotorRadius * 0.56, rotorRadius * 0.56, 0.0045, 12),
+      darkAlloyMat
+    );
+    rotorSpider.rotation.z = Math.PI / 2;
+    rotorSpider.position.x = -0.028;
+    wg.add(rotorSpider);
+
+    const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.020, 0.020, 0.092, 14), darkAlloyMat);
     hub.rotation.z = Math.PI / 2;
     wg.add(hub);
     return wg;
   };
 
-  const frontWheel = createWheel(false);
+  const frontWheel = createRoadWheel(false);
   frontWheel.position.copy(frontAxle);
   bikeTiltGroup.add(frontWheel);
 
-  const rearWheel = createWheel(true);
+  const rearWheel = createRoadWheel(true);
   rearWheel.position.copy(rearAxle);
   bikeTiltGroup.add(rearWheel);
 
   if (!isGhost) {
-    const cassette = new THREE.Mesh(new THREE.CylinderGeometry(0.052, 0.026, 0.036, 18), metalMat);
+    // Flat-mount hydraulic disc brake calipers on left fork leg & left rear stay
+    const frontCaliper = new THREE.Mesh(new THREE.BoxGeometry(0.024, 0.044, 0.032), darkAlloyMat);
+    frontCaliper.position.set(-0.038, frontAxle.y + 0.056, frontAxle.z + 0.042);
+    bikeTiltGroup.add(frontCaliper);
+
+    const rearCaliper = new THREE.Mesh(new THREE.BoxGeometry(0.024, 0.038, 0.032), darkAlloyMat);
+    rearCaliper.position.set(-0.042, rearAxle.y + 0.048, rearAxle.z - 0.044);
+    bikeTiltGroup.add(rearCaliper);
+
+    // 12-speed cassette & rear derailleur cage with twin jockey pulleys
+    const cassette = new THREE.Mesh(new THREE.CylinderGeometry(0.056, 0.024, 0.038, 20), metalMat);
     cassette.rotation.z = Math.PI / 2;
     cassette.position.set(0.046, rearAxle.y, rearAxle.z);
     bikeTiltGroup.add(cassette);
 
-    // Rear derailleur cage & jockey pulleys + rear disc brake rotor/caliper
     const derailleurCage = new THREE.Mesh(new THREE.BoxGeometry(0.014, 0.088, 0.024), darkAlloyMat);
     derailleurCage.position.set(0.056, rearAxle.y - 0.068, rearAxle.z + 0.012);
     derailleurCage.rotation.x = 0.28;
     bikeTiltGroup.add(derailleurCage);
 
-    const rearRotor = new THREE.Mesh(new THREE.CylinderGeometry(0.072, 0.072, 0.004, 20), metalMat);
-    rearRotor.rotation.z = Math.PI / 2;
-    rearRotor.position.set(-0.028, rearAxle.y, rearAxle.z);
-    bikeTiltGroup.add(rearRotor);
+    // Compact front derailleur mounted above chainrings
+    const frontDerailleur = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.048, 0.046), darkAlloyMat);
+    frontDerailleur.position.set(0.044, bbPos.y + 0.125, bbPos.z + 0.018);
+    bikeTiltGroup.add(frontDerailleur);
 
-    addAeroTube(
-      new THREE.Vector3(0.056, bbPos.y + 0.095, bbPos.z),
-      new THREE.Vector3(0.048, rearAxle.y + 0.044, rearAxle.z),
-      0.003,
-      0.004,
+    // Upper & lower metallic chain runs
+    addRoadTube(
+      bikeTiltGroup,
+      new THREE.Vector3(0.056, bbPos.y + 0.098, bbPos.z),
+      new THREE.Vector3(0.048, rearAxle.y + 0.046, rearAxle.z),
+      0.0028,
+      0.0038,
       metalMat
     );
-    addAeroTube(
-      new THREE.Vector3(0.056, bbPos.y - 0.095, bbPos.z),
-      new THREE.Vector3(0.048, rearAxle.y - 0.044, rearAxle.z),
-      0.003,
-      0.004,
+    addRoadTube(
+      bikeTiltGroup,
+      new THREE.Vector3(0.056, bbPos.y - 0.098, bbPos.z),
+      new THREE.Vector3(0.048, rearAxle.y - 0.046, rearAxle.z),
+      0.0028,
+      0.0038,
       metalMat
     );
   }
 
-  // Crankset & Level Clipless Pedals
+  // Hollow-forged 2x Road Crankset, 4-arm Spider Chainrings & Level Clipless Pedals
   const crankRadius = 0.17;
   const pedalX = 0.105;
   const crankGroup = new THREE.Group();
   crankGroup.position.copy(bbPos);
   bikeTiltGroup.add(crankGroup);
 
-  const chainring = new THREE.Mesh(new THREE.CylinderGeometry(0.106, 0.106, 0.009, 28), darkAlloyMat);
-  chainring.rotation.z = Math.PI / 2;
-  chainring.position.x = 0.056;
-  crankGroup.add(chainring);
+  const outerRing = new THREE.Mesh(new THREE.TorusGeometry(0.098, 0.009, 8, 32), darkAlloyMat);
+  outerRing.rotation.y = Math.PI / 2;
+  outerRing.position.x = 0.056;
+  crankGroup.add(outerRing);
+
+  const innerRing = new THREE.Mesh(new THREE.TorusGeometry(0.070, 0.007, 8, 26), metalMat);
+  innerRing.rotation.y = Math.PI / 2;
+  innerRing.position.x = 0.047;
+  crankGroup.add(innerRing);
+
+  for (let a = 0; a < 4; a++) {
+    const armAngle = (a / 4) * Math.PI * 2 + 0.35;
+    const spiderArm = new THREE.Mesh(new THREE.BoxGeometry(0.008, 0.096, 0.020), darkAlloyMat);
+    spiderArm.position.set(0.058, Math.cos(armAngle) * 0.046, Math.sin(armAngle) * 0.046);
+    spiderArm.rotation.x = armAngle;
+    crankGroup.add(spiderArm);
+  }
 
   const rightCrankArm = new THREE.Mesh(new THREE.BoxGeometry(0.015, crankRadius + 0.026, 0.028), darkAlloyMat);
   rightCrankArm.position.set(0.072, crankRadius * 0.5, 0);
@@ -2195,7 +3290,7 @@ function createCyclistRig(options: {
   const leftPedalGroup = createPedalMesh(-1);
   crankGroup.add(rightPedalGroup, leftPedalGroup);
 
-  // Continuous Organically Skinned Human Cyclist Avatar (Seamless Trunk, Legs, Arms, Sculpted Head & Aero Helmet)
+  // Continuous Organically Skinned Human Cyclist Avatar (Pro Road Posture + Realistic Face + Vented Road Helmet)
   const avatar = createHumanCyclistAvatar({
     isGhost,
     textures: avatarTextures,
@@ -2205,13 +3300,13 @@ function createCyclistRig(options: {
     accentMat,
     darkAlloyMat,
     tireMat,
-    visorMat,
   });
   riderBodyGroup.add(avatar.avatarGroup);
 
   const rig: CyclistRig = {
     root,
     bikeTiltGroup,
+    cockpitGroup,
     riderBodyGroup,
     frontWheel,
     rearWheel,
@@ -2244,8 +3339,8 @@ function orientUnitSegment(
 }
 
 /**
- * Scales the continuous skinned 3D cyclist avatar and saddle/seatpost fit from real rider height (cm)
- * and body mass (kg) while preserving natural human body proportions and exact aero-bar/pedal contact.
+ * Scales the continuous skinned 3D cyclist avatar, saddle/seatpost height, and ergonomic road cockpit reach/stack
+ * from real rider height (cm), weight (kg), and sex while keeping hands planted on STI brake hoods & feet on pedals.
  */
 function applyCyclistAnthropometry(
   rig: CyclistRig,
@@ -2254,7 +3349,7 @@ function applyCyclistAnthropometry(
   riderSex: AvatarSex = 'male',
   femaleMixOverride?: number
 ): void {
-  const { saddleY, saddleZ } = applyAvatarAnthropometry(
+  const { saddleY, saddleZ, cockpitOffsetY, cockpitOffsetZ } = applyAvatarAnthropometry(
     rig.avatar,
     rig.crankCenter,
     heightCm,
@@ -2263,8 +3358,10 @@ function applyCyclistAnthropometry(
     femaleMixOverride
   );
   rig.saddleMesh.position.set(0, saddleY, saddleZ);
-  _tmpVecA.set(0, Math.min(0.76, saddleY - 0.08), 0.192);
-  _tmpVecB.set(0, saddleY - 0.008, saddleZ + 0.005);
+  rig.cockpitGroup.position.set(0, cockpitOffsetY, cockpitOffsetZ);
+  // Anchor aero D-shaped seatpost collinearly inside the compact seat cluster (0, 0.720, 0.160)
+  _tmpVecA.set(0, Math.min(0.695, saddleY - 0.08), 0.154);
+  _tmpVecB.set(0, saddleY - 0.008, saddleZ + 0.006);
   orientUnitSegment(rig.seatpostMesh, _tmpVecA, _tmpVecB, 1.0);
 }
 
@@ -2538,14 +3635,51 @@ function createHillsideChalet(
     g.add(slope);
   }
 
-  // Timber roof ridge & fascia rafters + stone chimney
-  const ridge = new THREE.Mesh(new THREE.BoxGeometry(roofLen + 0.25, 0.26, 0.28), beamMat);
+  // Timber roof ridge, overhanging exposed gable purlins & capped stone chimney
+  const ridge = new THREE.Mesh(new THREE.BoxGeometry(roofLen + 0.35, 0.26, 0.28), beamMat);
   ridge.position.set(0, 8.38, 0);
   g.add(ridge);
 
-  const chimney = new THREE.Mesh(new THREE.BoxGeometry(0.85, 2.1, 0.85), stonePlinthMat);
-  chimney.position.set(2.3, 8.2, -1.1);
+  for (const pz of [-2.2, 2.2]) {
+    const purlin = new THREE.Mesh(new THREE.BoxGeometry(roofLen + 0.25, 0.18, 0.18), beamMat);
+    purlin.position.set(0, 6.95, pz);
+    g.add(purlin);
+  }
+
+  // Protruding carved timber alpine balcony with vertical railings & red geranium flowerboxes
+  const balconyDeck = new THREE.Mesh(new THREE.BoxGeometry(7.9, 0.18, 1.15), beamMat);
+  balconyDeck.position.set(0, 3.62, 3.35);
+  balconyDeck.castShadow = true;
+  g.add(balconyDeck);
+
+  const balconyRail = new THREE.Mesh(new THREE.BoxGeometry(7.9, 0.10, 0.12), beamMat);
+  balconyRail.position.set(0, 4.52, 3.86);
+  g.add(balconyRail);
+
+  const flowerMat = new THREE.MeshStandardMaterial({
+    color: env === 'coastal' ? 0xd9467a : 0xc81e38,
+    roughness: 0.85,
+  });
+  for (let bx = -3.4; bx <= 3.41; bx += 0.85) {
+    const post = new THREE.Mesh(new THREE.BoxGeometry(0.10, 0.90, 0.10), beamMat);
+    post.position.set(bx, 4.07, 3.86);
+    g.add(post);
+  }
+  for (const fx of [-2.2, 0, 2.2]) {
+    const box = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.20, 0.24), beamMat);
+    box.position.set(fx, 4.52, 4.02);
+    g.add(box);
+    const blooms = new THREE.Mesh(new THREE.BoxGeometry(1.05, 0.18, 0.22), flowerMat);
+    blooms.position.set(fx, 4.66, 4.03);
+    g.add(blooms);
+  }
+
+  const chimney = new THREE.Mesh(new THREE.BoxGeometry(0.88, 2.2, 0.88), stonePlinthMat);
+  chimney.position.set(2.3, 8.25, -1.1);
   g.add(chimney);
+  const chimneyCap = new THREE.Mesh(new THREE.BoxGeometry(1.08, 0.14, 1.08), stonePlinthMat);
+  chimneyCap.position.set(2.3, 9.40, -1.1);
+  g.add(chimneyCap);
 
   // Subtle glowing warm window panes in Sunset world
   if (env === 'sunset') {
@@ -2758,9 +3892,17 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
     scene.add(sunLight);
     scene.add(sunLight.target);
 
-    const fillLight = new THREE.DirectionalLight(palette.hemiSky, 0.52);
-    fillLight.position.set(-palette.sunPos[0] * 0.6, 24, 30);
+    const fillLight = new THREE.DirectionalLight(palette.hemiSky, 0.58);
+    fillLight.position.set(-palette.sunPos[0] * 0.55, 22, 34);
     scene.add(fillLight);
+
+    // Subtle outdoor sky-rim backlight to sculpt face, jersey shoulders, and carbon frame highlights
+    const rimLight = new THREE.DirectionalLight(
+      routeEnvironment === 'sunset' ? 0xffb878 : 0xe4f1ff,
+      routeEnvironment === 'sunset' ? 0.85 : 0.62
+    );
+    rimLight.position.set(-22, 16, 28);
+    scene.add(rimLight);
 
     const maxAniso = Math.min(renderer.capabilities.getMaxAnisotropy(), 8);
 
@@ -2866,16 +4008,20 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
     terrMesh.receiveShadow = !isSoftwareGl;
     worldGroup.add(terrMesh);
 
-    // 6. Photorealistic Bark Trees + Real Pine-Needle Foliage + Wildflowers + Granite Boulders + Dry-Stone Retaining Walls
+    // 6. Photorealistic Multi-Species Forest (Spruce, Windswept Pine, Airy Oak/Maple, Silver Birch/Cypress) + Lacy Shrubs + Wildflowers
     const barkTextures = createBarkTexture(maxAniso);
+    const birchBarkTex = createBirchBarkTexture(maxAniso);
     const coniferTextures = createConiferBoughTexture(maxAniso);
     const broadleafTextures = createBroadleafClusterTexture(maxAniso);
+    const fineFoliageTextures = createFineFoliageTexture(maxAniso, routeEnvironment === 'coastal');
     const grassTex = createGrassWildflowerTexture(maxAniso, routeEnvironment);
     const rockTextures = createRockPBRTextures(maxAniso);
     const chaletTextures = createChaletFacadeTexture(maxAniso);
 
-    const coniferCount = isSoftwareGl ? 58 : 124;
-    const broadleafCount = isSoftwareGl ? 30 : 62;
+    const coniferCount = isSoftwareGl ? 36 : 76;
+    const pineCount = isSoftwareGl ? 22 : 48;
+    const broadleafCount = isSoftwareGl ? 22 : 44;
+    const slenderTreeCount = isSoftwareGl ? 18 : 38;
 
     const barkMat = new THREE.MeshStandardMaterial({
       map: barkTextures.map,
@@ -2884,11 +4030,19 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
       roughness: 0.92,
       metalness: 0.02,
     });
+    const birchBarkMat = new THREE.MeshStandardMaterial({
+      map: routeEnvironment === 'coastal' ? barkTextures.map : birchBarkTex,
+      bumpMap: barkTextures.bumpMap,
+      bumpScale: 0.045,
+      roughness: 0.86,
+      metalness: 0.01,
+    });
     const coniferMat = new THREE.MeshStandardMaterial({
       map: coniferTextures.map,
       bumpMap: coniferTextures.bumpMap,
-      bumpScale: 0.045,
-      alphaTest: 0.36,
+      bumpScale: 0.048,
+      vertexColors: true,
+      alphaTest: 0.34,
       side: THREE.DoubleSide,
       roughness: 0.84,
       metalness: 0.01,
@@ -2896,14 +4050,26 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
     const broadleafMat = new THREE.MeshStandardMaterial({
       map: broadleafTextures.map,
       bumpMap: broadleafTextures.bumpMap,
-      bumpScale: 0.035,
-      alphaTest: 0.35,
+      bumpScale: 0.040,
+      vertexColors: true,
+      alphaTest: 0.34,
       side: THREE.DoubleSide,
-      roughness: 0.82,
+      roughness: 0.80,
+      metalness: 0.01,
+    });
+    const fineFoliageMat = new THREE.MeshStandardMaterial({
+      map: fineFoliageTextures.map,
+      bumpMap: fineFoliageTextures.bumpMap,
+      bumpScale: 0.036,
+      vertexColors: true,
+      alphaTest: 0.32,
+      side: THREE.DoubleSide,
+      roughness: 0.78,
       metalness: 0.01,
     });
 
-    const coniferTrunkGeo = createTaperedTrunkGeometry(3.2);
+    // Species 1: Feathery Alpine Spruce / Fir
+    const coniferTrunkGeo = createConiferTrunkGeometry();
     const coniferCanopyGeo = createConiferCanopyGeometry();
     const coniferTrunkInst = new THREE.InstancedMesh(coniferTrunkGeo, barkMat, coniferCount);
     const coniferCanopyInst = new THREE.InstancedMesh(coniferCanopyGeo, coniferMat, coniferCount);
@@ -2913,7 +4079,19 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
     }
     worldGroup.add(coniferTrunkInst, coniferCanopyInst);
 
-    const broadTrunkGeo = createTaperedTrunkGeometry(3.3);
+    // Species 2: Windswept Mountain Pine / Alpine Larch
+    const pineTrunkGeo = createMountainPineTrunkGeometry();
+    const pineCanopyGeo = createMountainPineCanopyGeometry();
+    const pineTrunkInst = new THREE.InstancedMesh(pineTrunkGeo, barkMat, pineCount);
+    const pineCanopyInst = new THREE.InstancedMesh(pineCanopyGeo, coniferMat, pineCount);
+    if (!isSoftwareGl) {
+      pineTrunkInst.castShadow = true;
+      pineCanopyInst.castShadow = true;
+    }
+    worldGroup.add(pineTrunkInst, pineCanopyInst);
+
+    // Species 3: Airy Multi-Sprig Broadleaf (Oak / Maple / Mediterranean Umbrella Pine)
+    const broadTrunkGeo = createBroadleafTrunkGeometry(routeEnvironment === 'coastal');
     const broadCanopyGeo = createBroadleafCanopyGeometry(routeEnvironment === 'coastal');
     const broadTrunkInst = new THREE.InstancedMesh(broadTrunkGeo, barkMat, broadleafCount);
     const broadCanopyInst = new THREE.InstancedMesh(broadCanopyGeo, broadleafMat, broadleafCount);
@@ -2923,11 +4101,31 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
     }
     worldGroup.add(broadTrunkInst, broadCanopyInst);
 
+    // Species 4: Slender Silver Birch / Aspen (Alpine & Sunset) or Mediterranean Cypress (Coastal)
+    const slenderTrunkGeo = createSlenderTreeTrunkGeometry(routeEnvironment === 'coastal');
+    const slenderCanopyGeo = createSlenderTreeCanopyGeometry(routeEnvironment === 'coastal');
+    const slenderTrunkInst = new THREE.InstancedMesh(slenderTrunkGeo, birchBarkMat, slenderTreeCount);
+    const slenderCanopyInst = new THREE.InstancedMesh(slenderCanopyGeo, fineFoliageMat, slenderTreeCount);
+    if (!isSoftwareGl) {
+      slenderTrunkInst.castShadow = true;
+      slenderCanopyInst.castShadow = true;
+    }
+    worldGroup.add(slenderTrunkInst, slenderCanopyInst);
+
+    // Lacy fine-detailed roadside shrubs & alpine heather/juniper clumps
+    const shrubCount = isSoftwareGl ? 40 : 86;
+    const shrubGeo = createRoadsideShrubGeometry();
+    const shrubInst = new THREE.InstancedMesh(shrubGeo, fineFoliageMat, shrubCount);
+    if (!isSoftwareGl) shrubInst.castShadow = true;
+    worldGroup.add(shrubInst);
+
     interface TreeSlot {
       zOffset: number;
       side: 1 | -1;
       lateralDist: number;
       scale: number;
+      widthAspect: number;
+      leanX: number;
       rotY: number;
     }
     const tmpCol = new THREE.Color();
@@ -2935,37 +4133,119 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
     const coniferSlots: TreeSlot[] = [];
     for (let i = 0; i < coniferCount; i++) {
       const side: 1 | -1 = palette.hasOcean ? 1 : i % 2 === 0 ? -1 : 1;
-      const lateralDist = 8.2 + Math.pow(seededRand(i * 11.3 + 1), 1.32) * 52;
-      const scale = 0.92 + seededRand(i * 7.7 + 5) * 1.38;
-      const zOffset = (i / coniferCount) * roadLen + seededRand(i * 2.9) * 2.8;
+      const lateralDist = 8.4 + Math.pow(seededRand(i * 11.3 + 1), 1.32) * 52;
+      const scale = 0.92 + seededRand(i * 7.7 + 5) * 1.48;
+      const widthAspect = 0.84 + seededRand(i * 4.3 + 2) * 0.32;
+      const leanX = (seededRand(i * 9.7 + 3) - 0.5) * 0.055;
+      const zOffset = (i / coniferCount) * roadLen + seededRand(i * 2.9) * 3.4;
       const rotY = seededRand(i * 17.1) * Math.PI * 2;
-      coniferSlots.push({ zOffset, side, lateralDist, scale, rotY });
+      coniferSlots.push({ zOffset, side, lateralDist, scale, widthAspect, leanX, rotY });
 
       const cMix = seededRand(i * 19.3);
       if (cMix < 0.34) tmpCol.copy(palette.foliageA);
       else if (cMix < 0.68) tmpCol.copy(palette.foliageB);
       else tmpCol.copy(palette.foliageC);
       tmpCol.multiplyScalar(1.36);
-      tmpCol.offsetHSL((seededRand(i * 3.1) - 0.5) * 0.03, 0, (seededRand(i * 5.9) - 0.5) * 0.09);
+      // Natural conifer hue diversity (cool blue-spruce to rich emerald fir)
+      tmpCol.offsetHSL((seededRand(i * 3.1) - 0.45) * 0.055, (seededRand(i * 4.7) - 0.5) * 0.08, (seededRand(i * 5.9) - 0.5) * 0.11);
       coniferCanopyInst.setColorAt(i, tmpCol);
     }
     if (coniferCanopyInst.instanceColor) coniferCanopyInst.instanceColor.needsUpdate = true;
 
+    const pineSlots: TreeSlot[] = [];
+    for (let i = 0; i < pineCount; i++) {
+      const side: 1 | -1 = palette.hasOcean ? 1 : i % 2 === 0 ? 1 : -1;
+      const lateralDist = 8.8 + Math.pow(seededRand(i * 15.1 + 7), 1.28) * 50;
+      const scale = 0.96 + seededRand(i * 8.9 + 3) * 1.34;
+      const widthAspect = 0.88 + seededRand(i * 6.1 + 1) * 0.34;
+      const leanX = (seededRand(i * 10.3 + 4) - 0.5) * 0.07;
+      const zOffset = (i / pineCount) * roadLen + seededRand(i * 5.3) * 4.2;
+      const rotY = seededRand(i * 21.7) * Math.PI * 2;
+      pineSlots.push({ zOffset, side, lateralDist, scale, widthAspect, leanX, rotY });
+
+      tmpCol.lerpColors(palette.foliageB, palette.foliageC, seededRand(i * 12.7));
+      tmpCol.multiplyScalar(1.42);
+      // Slightly warmer olive-pine / alpine larch hue shift for distinct forest texture
+      tmpCol.offsetHSL(-0.025 + (seededRand(i * 6.3) - 0.5) * 0.06, 0.03, (seededRand(i * 7.9) - 0.5) * 0.10);
+      pineCanopyInst.setColorAt(i, tmpCol);
+    }
+    if (pineCanopyInst.instanceColor) pineCanopyInst.instanceColor.needsUpdate = true;
+
     const broadleafSlots: TreeSlot[] = [];
     for (let i = 0; i < broadleafCount; i++) {
       const side: 1 | -1 = palette.hasOcean ? 1 : i % 2 === 0 ? 1 : -1;
-      const lateralDist = 8.8 + Math.pow(seededRand(i * 13.7 + 9), 1.25) * 44;
-      const scale = 0.88 + seededRand(i * 6.3 + 3) * 1.25;
+      const lateralDist = 9.0 + Math.pow(seededRand(i * 13.7 + 9), 1.25) * 44;
+      const scale = 0.88 + seededRand(i * 6.3 + 3) * 1.32;
+      const widthAspect = 0.86 + seededRand(i * 5.7 + 8) * 0.34;
+      const leanX = (seededRand(i * 8.1 + 2) - 0.5) * 0.05;
       const zOffset = (i / broadleafCount) * roadLen + seededRand(i * 4.1) * 4.5;
       const rotY = seededRand(i * 23.1) * Math.PI * 2;
-      broadleafSlots.push({ zOffset, side, lateralDist, scale, rotY });
+      broadleafSlots.push({ zOffset, side, lateralDist, scale, widthAspect, leanX, rotY });
 
       tmpCol.lerpColors(palette.broadleafA, palette.broadleafB, seededRand(i * 14.9));
-      tmpCol.multiplyScalar(1.34);
-      tmpCol.offsetHSL((seededRand(i * 5.3) - 0.5) * 0.04, 0, (seededRand(i * 7.1) - 0.5) * 0.09);
+      tmpCol.multiplyScalar(1.38);
+      // Subtle seasonal oak/maple variety (fresh emerald, olive, occasional warm golden-russet crown)
+      const seasonalAccent =
+        routeEnvironment !== 'coastal' && seededRand(i * 17.9) > 0.82 ? -0.085 : 0;
+      tmpCol.offsetHSL(
+        seasonalAccent + (seededRand(i * 5.3) - 0.5) * 0.055,
+        seasonalAccent !== 0 ? 0.14 : 0,
+        (seededRand(i * 7.1) - 0.5) * 0.10
+      );
       broadCanopyInst.setColorAt(i, tmpCol);
     }
     if (broadCanopyInst.instanceColor) broadCanopyInst.instanceColor.needsUpdate = true;
+
+    const slenderSlots: TreeSlot[] = [];
+    for (let i = 0; i < slenderTreeCount; i++) {
+      const side: 1 | -1 = palette.hasOcean ? 1 : i % 2 === 0 ? -1 : 1;
+      const lateralDist = 8.2 + Math.pow(seededRand(i * 16.3 + 4), 1.22) * 38;
+      const scale = 0.88 + seededRand(i * 7.1 + 6) * 1.18;
+      const widthAspect = routeEnvironment === 'coastal' ? 0.85 + seededRand(i * 4.9) * 0.25 : 0.88 + seededRand(i * 4.9) * 0.30;
+      const leanX = (seededRand(i * 11.9 + 5) - 0.5) * 0.06;
+      const zOffset = (i / slenderTreeCount) * roadLen + seededRand(i * 3.7) * 5.0;
+      const rotY = seededRand(i * 27.3) * Math.PI * 2;
+      slenderSlots.push({ zOffset, side, lateralDist, scale, widthAspect, leanX, rotY });
+
+      if (routeEnvironment === 'coastal') {
+        // Deep sculpted Tuscan cypress green
+        tmpCol.copy(palette.foliageA).multiplyScalar(1.34);
+        tmpCol.offsetHSL((seededRand(i * 4.3) - 0.5) * 0.04, 0.04, (seededRand(i * 6.1) - 0.5) * 0.09);
+      } else {
+        // Sunlit Silver Birch / Aspen lime-green & occasional golden-yellow foliage
+        const isGoldenBirch = seededRand(i * 13.3) > 0.72;
+        tmpCol.lerpColors(palette.broadleafB, palette.foliageC, seededRand(i * 9.1));
+        tmpCol.multiplyScalar(isGoldenBirch ? 1.56 : 1.48);
+        tmpCol.offsetHSL(
+          isGoldenBirch ? -0.095 : -0.03 + (seededRand(i * 5.7) - 0.5) * 0.045,
+          isGoldenBirch ? 0.22 : 0.06,
+          (seededRand(i * 7.3) - 0.5) * 0.08
+        );
+      }
+      slenderCanopyInst.setColorAt(i, tmpCol);
+    }
+    if (slenderCanopyInst.instanceColor) slenderCanopyInst.instanceColor.needsUpdate = true;
+
+    const shrubSlots: TreeSlot[] = [];
+    for (let i = 0; i < shrubCount; i++) {
+      const side: 1 | -1 = palette.hasOcean ? (i % 5 === 0 ? -1 : 1) : i % 2 === 0 ? -1 : 1;
+      const lateralDist =
+        side === -1 && palette.hasOcean
+          ? 5.8 + seededRand(i * 3.9) * 2.6
+          : 6.2 + Math.pow(seededRand(i * 8.7 + 2), 1.4) * 22.0;
+      const scale = 0.68 + seededRand(i * 5.1 + 7) * 0.92;
+      const widthAspect = 0.85 + seededRand(i * 3.7) * 0.40;
+      const leanX = 0;
+      const zOffset = (i / shrubCount) * roadLen + seededRand(i * 3.3) * 3.5;
+      const rotY = seededRand(i * 19.7) * Math.PI * 2;
+      shrubSlots.push({ zOffset, side, lateralDist, scale, widthAspect, leanX, rotY });
+
+      tmpCol.lerpColors(palette.shrubTint, palette.broadleafA, seededRand(i * 6.7));
+      tmpCol.multiplyScalar(1.26);
+      tmpCol.offsetHSL((seededRand(i * 2.9) - 0.5) * 0.055, 0.03, (seededRand(i * 4.1) - 0.5) * 0.10);
+      shrubInst.setColorAt(i, tmpCol);
+    }
+    if (shrubInst.instanceColor) shrubInst.instanceColor.needsUpdate = true;
 
     const grassCount = isSoftwareGl ? 95 : 210;
     const grassGeo = createGrassTuftGeometry();
@@ -2998,16 +4278,17 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
     if (grassInst.instanceColor) grassInst.instanceColor.needsUpdate = true;
 
     const rockCount = isSoftwareGl ? 28 : 54;
-    const rockGeo = new THREE.DodecahedronGeometry(0.92, 1);
-    {
-      const rp = rockGeo.attributes.position as THREE.BufferAttribute;
-      for (let i = 0; i < rp.count; i++) {
-        const s = 0.76 + seededRand(i * 4.3 + 2) * 0.46;
-        rp.setXYZ(i, rp.getX(i) * s, rp.getY(i) * s * 0.68, rp.getZ(i) * s);
-      }
-      rockGeo.computeVertexNormals();
-    }
+    const rockGeo = createStratifiedBoulderGeometry();
     const rockMat = new THREE.MeshStandardMaterial({
+      color: palette.rockColor,
+      map: rockTextures.map,
+      bumpMap: rockTextures.bumpMap,
+      bumpScale: 0.16,
+      vertexColors: true,
+      roughness: 0.93,
+      metalness: 0.03,
+    });
+    const stoneWallMat = new THREE.MeshStandardMaterial({
       color: palette.rockColor,
       map: rockTextures.map,
       bumpMap: rockTextures.bumpMap,
@@ -3026,11 +4307,11 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
       rotY: seededRand(i * 13.7) * Math.PI * 2,
     }));
 
-    // European Alpine / Coastal Dry-Stone Retaining Masonry Wall along hillside embankment
+    // Battered European Alpine / Coastal Dry-Stone Retaining Masonry Wall with Coping Cap & Buttresses
     const stoneWallCount = isSoftwareGl ? 18 : 34;
     const stoneWallSegLen = roadLen / stoneWallCount;
-    const stoneWallGeo = new THREE.BoxGeometry(0.75, 1.35, stoneWallSegLen + 0.18);
-    const stoneWallInst = new THREE.InstancedMesh(stoneWallGeo, rockMat, stoneWallCount);
+    const stoneWallGeo = createStoneWallSegmentGeometry(stoneWallSegLen);
+    const stoneWallInst = new THREE.InstancedMesh(stoneWallGeo, stoneWallMat, stoneWallCount);
     if (!isSoftwareGl) {
       stoneWallInst.castShadow = true;
       stoneWallInst.receiveShadow = true;
@@ -3059,37 +4340,48 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
     ];
     for (const ch of chalets) worldGroup.add(ch.group);
 
-    // 7. Guardrails, Reflective Guide Posts & Race Gantry Arch
+    // 7. Corrugated W-Beam / Chamfered Alpine Timber Guardrails, Slanted European Delineator Posts & Race Gantries
+    const isTimberRail = palette.guardrailMode === 'timber';
     const railCount = 44;
     const railSpacing = roadLen / railCount;
-    const postGeo = new THREE.BoxGeometry(0.11, 0.88, 0.11);
-    const railBeamGeo = new THREE.BoxGeometry(0.08, 0.22, railSpacing + 0.14);
+    const postGeo = createGuardrailPostGeometry(isTimberRail);
+    const railBeamGeo = createGuardrailBeamGeometry(isTimberRail, railSpacing + 0.14);
     const postMat = new THREE.MeshStandardMaterial({
-      color: palette.guardrailMode === 'timber' ? 0x6b533b : 0x7b8594,
-      roughness: palette.guardrailMode === 'timber' ? 0.9 : 0.42,
-      metalness: palette.guardrailMode === 'timber' ? 0.04 : 0.72,
+      color: isTimberRail ? 0x6b533b : 0x7b8594,
+      map: isTimberRail ? barkTextures.map : null,
+      roughness: isTimberRail ? 0.90 : 0.42,
+      metalness: isTimberRail ? 0.04 : 0.72,
     });
     const beamMat = new THREE.MeshStandardMaterial({
-      color: palette.guardrailMode === 'timber' ? 0x7d6247 : 0xb8c2cf,
-      roughness: palette.guardrailMode === 'timber' ? 0.88 : 0.32,
-      metalness: palette.guardrailMode === 'timber' ? 0.05 : 0.78,
+      color: isTimberRail ? 0x7f6348 : 0xc0cad6,
+      map: isTimberRail ? barkTextures.map : null,
+      roughness: isTimberRail ? 0.86 : 0.30,
+      metalness: isTimberRail ? 0.05 : 0.80,
     });
     const railPostInst = new THREE.InstancedMesh(postGeo, postMat, railCount * 2);
     const railBeamInst = new THREE.InstancedMesh(railBeamGeo, beamMat, railCount * 2);
+    if (!isSoftwareGl) {
+      railPostInst.castShadow = true;
+      railBeamInst.castShadow = true;
+    }
     worldGroup.add(railPostInst, railBeamInst);
 
     const markerCount = 16;
-    const markerPostGeo = new THREE.BoxGeometry(0.10, 0.95, 0.07);
-    const markerPostMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.4 });
-    const markerGlowGeo = new THREE.BoxGeometry(0.11, 0.18, 0.08);
+    const markerPostGeo = createDelineatorPostGeometry();
+    const markerPostMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.38 });
+    const markerBandGeo = new THREE.BoxGeometry(0.118, 0.24, 0.088);
+    const markerBandMat = new THREE.MeshStandardMaterial({ color: 0x151922, roughness: 0.6 });
+    const markerGlowGeo = new THREE.BoxGeometry(0.124, 0.095, 0.092);
     const markerGlowMat = new THREE.MeshStandardMaterial({
       color: palette.archAccent,
       emissive: palette.archAccent,
-      emissiveIntensity: 1.6,
+      emissiveIntensity: 1.5,
+      roughness: 0.22,
     });
     const markerPostInst = new THREE.InstancedMesh(markerPostGeo, markerPostMat, markerCount * 2);
+    const markerBandInst = new THREE.InstancedMesh(markerBandGeo, markerBandMat, markerCount * 2);
     const markerGlowInst = new THREE.InstancedMesh(markerGlowGeo, markerGlowMat, markerCount * 2);
-    worldGroup.add(markerPostInst, markerGlowInst);
+    worldGroup.add(markerPostInst, markerBandInst, markerGlowInst);
 
     const gantry = createRaceGantry(palette.archAccent, 'ERGO LAB TT · TIME TRIAL');
     worldGroup.add(gantry);
@@ -3104,6 +4396,7 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
     const carbonTextures = createCarbonPBRTextures(maxAniso);
     const skinTextures = createSkinPBRTextures(maxAniso);
     const contactShadowMap = createContactShadowTexture();
+    const gpsScreenMap = createGpsComputerScreenTexture();
 
     const mainCyclist = createCyclistRig({
       isGhost: false,
@@ -3116,6 +4409,7 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
       carbonBump: carbonTextures.bumpMap,
       skinBump: skinTextures.bumpMap,
       contactShadowMap,
+      gpsScreenMap,
     });
     scene.add(mainCyclist.root);
 
@@ -3291,21 +4585,52 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
         const cx = roadCenterX(z, scroll);
         const baseY = sampleRoadY(z) + terrainElevation(s, dx, routeEnvironment);
 
-        _tmpEuler.set(0, slot.rotY, 0);
+        const treeSway = Math.sin(timeSec * 1.15 + slot.zOffset * 0.22) * 0.011;
+        const wScale = slot.scale * slot.widthAspect;
+        _tmpEuler.set(slot.leanX, slot.rotY, 0);
         _tmpQuat.setFromEuler(_tmpEuler);
-        _tmpScale.set(slot.scale, slot.scale, slot.scale);
+        _tmpScale.set(wScale, slot.scale, wScale);
 
-        // Tapered trunk pivots cleanly at bottom-center (y=0) so flared roots sit flush in terrain
-        _tmpPos.set(cx + dx, baseY - 0.18 * slot.scale, z);
+        _tmpPos.set(cx + dx, baseY - 0.20 * slot.scale, z);
         _tmpMat4.compose(_tmpPos, _tmpQuat, _tmpScale);
         coniferTrunkInst.setMatrixAt(i, _tmpMat4);
 
-        _tmpPos.set(cx + dx, baseY + 0.85 * slot.scale, z);
+        _tmpEuler.set(slot.leanX + treeSway * 0.6, slot.rotY, treeSway);
+        _tmpQuat.setFromEuler(_tmpEuler);
+        _tmpPos.set(cx + dx, baseY + 0.66 * slot.scale, z);
         _tmpMat4.compose(_tmpPos, _tmpQuat, _tmpScale);
         coniferCanopyInst.setMatrixAt(i, _tmpMat4);
       }
       coniferTrunkInst.instanceMatrix.needsUpdate = true;
       coniferCanopyInst.instanceMatrix.needsUpdate = true;
+
+      for (let i = 0; i < pineCount; i++) {
+        const slot = pineSlots[i];
+        const wrapped = ((slot.zOffset + scroll) % roadLen + roadLen) % roadLen;
+        const z = wrapped - (roadLen - 28);
+        const s = scroll - z;
+        const dx = slot.side * slot.lateralDist;
+        const cx = roadCenterX(z, scroll);
+        const baseY = sampleRoadY(z) + terrainElevation(s, dx, routeEnvironment);
+
+        const pineSway = Math.sin(timeSec * 1.05 + slot.zOffset * 0.25) * 0.012;
+        const wScale = slot.scale * slot.widthAspect;
+        _tmpEuler.set(slot.leanX, slot.rotY, 0);
+        _tmpQuat.setFromEuler(_tmpEuler);
+        _tmpScale.set(wScale, slot.scale, wScale);
+
+        _tmpPos.set(cx + dx, baseY - 0.18 * slot.scale, z);
+        _tmpMat4.compose(_tmpPos, _tmpQuat, _tmpScale);
+        pineTrunkInst.setMatrixAt(i, _tmpMat4);
+
+        _tmpEuler.set(slot.leanX + pineSway * 0.5, slot.rotY, pineSway);
+        _tmpQuat.setFromEuler(_tmpEuler);
+        _tmpPos.set(cx + dx, baseY - 0.18 * slot.scale, z);
+        _tmpMat4.compose(_tmpPos, _tmpQuat, _tmpScale);
+        pineCanopyInst.setMatrixAt(i, _tmpMat4);
+      }
+      pineTrunkInst.instanceMatrix.needsUpdate = true;
+      pineCanopyInst.instanceMatrix.needsUpdate = true;
 
       for (let i = 0; i < broadleafCount; i++) {
         const slot = broadleafSlots[i];
@@ -3316,20 +4641,71 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
         const cx = roadCenterX(z, scroll);
         const baseY = sampleRoadY(z) + terrainElevation(s, dx, routeEnvironment);
 
-        _tmpEuler.set(0, slot.rotY, 0);
+        const crownSway = Math.sin(timeSec * 1.3 + slot.zOffset * 0.18) * 0.014;
+        const wScale = slot.scale * slot.widthAspect;
+        _tmpEuler.set(slot.leanX, slot.rotY, 0);
         _tmpQuat.setFromEuler(_tmpEuler);
-        _tmpScale.set(slot.scale, slot.scale, slot.scale);
+        _tmpScale.set(wScale, slot.scale, wScale);
 
-        _tmpPos.set(cx + dx, baseY - 0.16 * slot.scale, z);
+        _tmpPos.set(cx + dx, baseY - 0.18 * slot.scale, z);
         _tmpMat4.compose(_tmpPos, _tmpQuat, _tmpScale);
         broadTrunkInst.setMatrixAt(i, _tmpMat4);
 
-        _tmpPos.set(cx + dx, baseY + 0.85 * slot.scale, z);
+        _tmpEuler.set(slot.leanX + crownSway * 0.5, slot.rotY, crownSway);
+        _tmpQuat.setFromEuler(_tmpEuler);
+        _tmpPos.set(cx + dx, baseY - 0.18 * slot.scale, z);
         _tmpMat4.compose(_tmpPos, _tmpQuat, _tmpScale);
         broadCanopyInst.setMatrixAt(i, _tmpMat4);
       }
       broadTrunkInst.instanceMatrix.needsUpdate = true;
       broadCanopyInst.instanceMatrix.needsUpdate = true;
+
+      for (let i = 0; i < slenderTreeCount; i++) {
+        const slot = slenderSlots[i];
+        const wrapped = ((slot.zOffset + scroll) % roadLen + roadLen) % roadLen;
+        const z = wrapped - (roadLen - 28);
+        const s = scroll - z;
+        const dx = slot.side * slot.lateralDist;
+        const cx = roadCenterX(z, scroll);
+        const baseY = sampleRoadY(z) + terrainElevation(s, dx, routeEnvironment);
+
+        const birchSway = Math.sin(timeSec * 1.45 + slot.zOffset * 0.27) * 0.017;
+        const wScale = slot.scale * slot.widthAspect;
+        _tmpEuler.set(slot.leanX, slot.rotY, 0);
+        _tmpQuat.setFromEuler(_tmpEuler);
+        _tmpScale.set(wScale, slot.scale, wScale);
+
+        _tmpPos.set(cx + dx, baseY - 0.16 * slot.scale, z);
+        _tmpMat4.compose(_tmpPos, _tmpQuat, _tmpScale);
+        slenderTrunkInst.setMatrixAt(i, _tmpMat4);
+
+        _tmpEuler.set(slot.leanX + birchSway * 0.6, slot.rotY, birchSway);
+        _tmpQuat.setFromEuler(_tmpEuler);
+        _tmpPos.set(cx + dx, baseY - 0.16 * slot.scale, z);
+        _tmpMat4.compose(_tmpPos, _tmpQuat, _tmpScale);
+        slenderCanopyInst.setMatrixAt(i, _tmpMat4);
+      }
+      slenderTrunkInst.instanceMatrix.needsUpdate = true;
+      slenderCanopyInst.instanceMatrix.needsUpdate = true;
+
+      for (let i = 0; i < shrubCount; i++) {
+        const slot = shrubSlots[i];
+        const wrapped = ((slot.zOffset + scroll) % roadLen + roadLen) % roadLen;
+        const z = wrapped - (roadLen - 28);
+        const s = scroll - z;
+        const dx = slot.side * slot.lateralDist;
+        const cx = roadCenterX(z, scroll);
+        const baseY = sampleRoadY(z) + terrainElevation(s, dx, routeEnvironment);
+
+        const bushSway = Math.sin(timeSec * 1.7 + slot.zOffset * 0.35) * 0.028;
+        _tmpEuler.set(bushSway * 0.5, slot.rotY, bushSway);
+        _tmpQuat.setFromEuler(_tmpEuler);
+        _tmpScale.set(slot.scale * slot.widthAspect, slot.scale * 0.90, slot.scale * slot.widthAspect);
+        _tmpPos.set(cx + dx, baseY - 0.08, z);
+        _tmpMat4.compose(_tmpPos, _tmpQuat, _tmpScale);
+        shrubInst.setMatrixAt(i, _tmpMat4);
+      }
+      shrubInst.instanceMatrix.needsUpdate = true;
 
       for (let i = 0; i < grassCount; i++) {
         const slot = grassSlots[i];
@@ -3423,17 +4799,19 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
           const side = sIdx === 0 ? -1 : 1;
           const idx = i * 2 + sIdx;
           const x = cx + side * 5.38;
+          const facingYaw = side === 1 ? yaw + Math.PI : yaw;
+          const beamPitch = side === 1 ? -segPitch : segPitch;
 
-          // Vertical guardrail posts seated cleanly along the slope
-          _tmpEuler.set(0, yaw, 0, 'YXZ');
+          // Vertical guardrail posts seated cleanly along the slope (offset blocks face inward toward road)
+          _tmpEuler.set(0, facingYaw, 0, 'YXZ');
           _tmpQuat.setFromEuler(_tmpEuler);
           _tmpScale.set(1, 1, 1);
           _tmpPos.set(x, sy0 + 0.42, z);
           _tmpMat4.compose(_tmpPos, _tmpQuat, _tmpScale);
           railPostInst.setMatrixAt(idx, _tmpMat4);
 
-          // Sloped guardrail beams pitched seamlessly over hill crests & valleys
-          _tmpEuler.set(segPitch, yaw, 0, 'YXZ');
+          // Sloped corrugated W-beam / timber guardrail beams pitched seamlessly over hill crests & valleys
+          _tmpEuler.set(beamPitch, facingYaw, 0, 'YXZ');
           _tmpQuat.setFromEuler(_tmpEuler);
           _tmpScale.set(1, 1, slopeStretch);
           _tmpPos.set(
@@ -3452,25 +4830,34 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
       for (let i = 0; i < markerCount; i++) {
         const wrapped = ((i * markerStep + scroll) % roadLen + roadLen) % roadLen;
         const z = wrapped - (roadLen - 28);
+        const zNext = z - 2.0;
         const cx = roadCenterX(z, scroll);
+        const cxNext = roadCenterX(zNext, scroll);
         const sy = sampleRoadY(z);
-        _tmpQuat.identity();
+        const yaw = roadYaw(cx, cxNext, 2.0);
+        _tmpEuler.set(0, yaw, 0, 'YXZ');
+        _tmpQuat.setFromEuler(_tmpEuler);
         _tmpScale.set(1, 1, 1);
 
         for (let sIdx = 0; sIdx < 2; sIdx++) {
           const side = sIdx === 0 ? -1 : 1;
           const idx = i * 2 + sIdx;
           const x = cx + side * 5.1;
-          _tmpPos.set(x, sy + 0.48, z);
+          _tmpPos.set(x, sy + 0.46, z);
           _tmpMat4.compose(_tmpPos, _tmpQuat, _tmpScale);
           markerPostInst.setMatrixAt(idx, _tmpMat4);
 
-          _tmpPos.set(x, sy + 0.78, z);
+          _tmpPos.set(x, sy + 0.72, z);
+          _tmpMat4.compose(_tmpPos, _tmpQuat, _tmpScale);
+          markerBandInst.setMatrixAt(idx, _tmpMat4);
+
+          _tmpPos.set(x, sy + 0.75, z);
           _tmpMat4.compose(_tmpPos, _tmpQuat, _tmpScale);
           markerGlowInst.setMatrixAt(idx, _tmpMat4);
         }
       }
       markerPostInst.instanceMatrix.needsUpdate = true;
+      markerBandInst.instanceMatrix.needsUpdate = true;
       markerGlowInst.instanceMatrix.needsUpdate = true;
 
       const gantryPeriod = 350;
@@ -3631,8 +5018,8 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
       camera.position.set(initCx + 1.65, sampleRoadY(-0.35) + 1.26, -0.35);
       camera.lookAt(roadCenterX(-26, 0) + 1.65, sampleRoadY(-26) * 0.68 + 1.08, -26);
     } else if (initCamMode === 'broadcast') {
-      camera.position.set(initCx + 4.3, sampleRoadY(-4.4) + 1.55, -4.4);
-      camera.lookAt(initCx + 1.65, sampleRoadY(0) + 0.98, 0);
+      camera.position.set(initCx + 3.8, sampleRoadY(-3.35) + 1.42, -3.35);
+      camera.lookAt(initCx + 1.65, sampleRoadY(0) + 1.06, -0.08);
     } else {
       camera.position.set(initCx + 1.65, sampleRoadY(4.1) + 2.08, 4.1);
       camera.lookAt(initCx + 1.65, sampleRoadY(-18) * 0.72 + 1.12, -18);
@@ -3811,9 +5198,10 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
         updateCyclistBiomechanics(mainCyclist, mainCrankAngle, mainEffort);
       }
 
-      const effortLean = Math.min(1, s.powerW / 380) * 0.032 + 0.008;
+      // Subtle realistic seated road bike lean (minimal rocking!)
+      const effortLean = Math.min(1, s.powerW / 440) * 0.011 + 0.0025;
       const bikeLean =
-        (smoothCadenceRpm > 5 ? Math.sin(mainCrankAngle) * effortLean : 0) - curvature * 0.22;
+        (smoothCadenceRpm > 5 ? Math.sin(mainCrankAngle) * effortLean : 0) - curvature * 0.20;
       mainCyclist.bikeTiltGroup.rotation.z = bikeLean;
 
       // Position & animate translucent 3D Ghost Pacer Rider on the curved hill profile
@@ -3843,7 +5231,7 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
         ghostEffort.elapsedSec = elapsedTotal + 1.7;
         ghostEffort.dt = dt;
         updateCyclistBiomechanics(ghostCyclist, ghostCrankAngle, ghostEffort);
-        ghostCyclist.bikeTiltGroup.rotation.z = Math.sin(ghostCrankAngle) * 0.022;
+        ghostCyclist.bikeTiltGroup.rotation.z = Math.sin(ghostCrankAngle) * 0.008;
       } else {
         ghostCyclist.root.visible = false;
       }
@@ -3885,10 +5273,10 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
         _tmpCamLook.set(lookX, lookY, lookZ);
         camera.lookAt(_tmpCamLook);
       } else if (s.cameraMode === 'broadcast') {
-        const orbit = Math.sin(elapsedTotal * 0.24) * 1.1;
-        const camZ = -4.1 + orbit * 0.4;
-        _tmpCamTarget.set(rx + 2.85 + orbit * 0.5, sampleRoadY(camZ) + 1.48, camZ);
-        _tmpCamLook.set(rx, sampleRoadY(0) + 0.96, 0.0);
+        const orbit = Math.sin(elapsedTotal * 0.22) * 0.85;
+        const camZ = -3.28 + orbit * 0.36;
+        _tmpCamTarget.set(rx + 2.15 + orbit * 0.42, sampleRoadY(camZ) + 1.40, camZ);
+        _tmpCamLook.set(rx, sampleRoadY(0) + 1.06, -0.08);
         camera.position.lerp(_tmpCamTarget, Math.min(1, dt * 5));
         camera.lookAt(_tmpCamLook);
       } else {
@@ -3955,10 +5343,13 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
       rockTextures.bumpMap.dispose();
       barkTextures.map.dispose();
       barkTextures.bumpMap.dispose();
+      birchBarkTex.dispose();
       coniferTextures.map.dispose();
       coniferTextures.bumpMap.dispose();
       broadleafTextures.map.dispose();
       broadleafTextures.bumpMap.dispose();
+      fineFoliageTextures.map.dispose();
+      fineFoliageTextures.bumpMap.dispose();
       chaletTextures.map.dispose();
       carbonTextures.map.dispose();
       carbonTextures.bumpMap.dispose();
@@ -3969,6 +5360,7 @@ export const Cyclist3DScene: React.FC<Cyclist3DSceneProps> = ({
       avatarTextures.dispose();
       fabricBump.dispose();
       contactShadowMap.dispose();
+      gpsScreenMap.dispose();
       composer?.dispose();
       envTarget.dispose();
       pmrem.dispose();
