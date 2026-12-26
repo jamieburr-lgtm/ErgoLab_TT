@@ -18,6 +18,8 @@ import {
   gearAndGradeToTorqueNm,
   getGearByIndex,
 } from '../utils/timeTrialPhysics';
+import { createPrecisionInterval } from '../utils/precisionTimer';
+import { POWER_METER_NAME_PREFIXES } from './referencePowerMeter';
 
 // Standard Bluetooth SIG & Wahoo GATT UUIDs
 const FTMS_SERVICE_UUID = 0x1826;
@@ -132,9 +134,17 @@ export class ErgometerManager {
   private ftmsDataChar: BLECharacteristic | null = null;
   private cpDataChar: BLECharacteristic | null = null;
   private cscDataChar: BLECharacteristic | null = null;
+  private intentionalBikeDisconnect = false;
+  private bikeReconnecting = false;
+  private bikeConnectionGen = 0;
 
   private hrDevice: BLEDevice | null = null;
   private hrChar: BLECharacteristic | null = null;
+  private hrIntentionalDisconnect = false;
+  private hrReconnecting = false;
+  private hrConnectionGen = 0;
+  private lastHrReceivedMs = 0;
+  private stopHrWatchdog: (() => void) | null = null;
 
   // Secondary BLE Cycling Power Meter (0x1818) for live dual-recording (e.g. Assioma / Garmin Rally)
   private pedalDevice: BLEDevice | null = null;
@@ -166,7 +176,7 @@ export class ErgometerManager {
   private lastTorqueTickMs = 0;
   private lowRpmSinceMs: number | null = null;
   private commandedWatts: number | undefined = undefined;
-  private torqueLoopTimer: number | null = null;
+  private stopTorqueLoop: (() => void) | null = null;
   private writeQueue: Promise<void> = Promise.resolve();
 
   // Simulator & BLE FTMS protocol state
@@ -312,7 +322,7 @@ export class ErgometerManager {
 
   private startDynamicTorqueLoop(): void {
     this.stopDynamicTorqueLoop();
-    this.torqueLoopTimer = window.setInterval(() => {
+    this.stopTorqueLoop = createPrecisionInterval(() => {
       if (
         this.driver !== 'wahoo-ble' ||
         !this.shouldUseConstantTorqueMode() ||
@@ -326,9 +336,9 @@ export class ErgometerManager {
   }
 
   private stopDynamicTorqueLoop(): void {
-    if (this.torqueLoopTimer !== null) {
-      clearInterval(this.torqueLoopTimer);
-      this.torqueLoopTimer = null;
+    if (this.stopTorqueLoop !== null) {
+      this.stopTorqueLoop();
+      this.stopTorqueLoop = null;
     }
   }
 
@@ -428,16 +438,6 @@ export class ErgometerManager {
       return;
     }
 
-    await this.disconnectBike();
-    this.callbacks.onBikeStatusChange('connecting', 'Scanning BLE…', 'wahoo-ble');
-    this.log(
-      'INFO',
-      'BLE-FTMS',
-      acceptAllDevices
-        ? 'Scanning all nearby Bluetooth LE devices (compatibility fallback)...'
-        : 'Requesting Bluetooth FTMS / Cycling Power Smart Ergometer (0x1826 / 0x1818)...'
-    );
-
     try {
       const bt = (navigator as unknown as { bluetooth: WebBluetoothAPI }).bluetooth;
       const optionalServices = [
@@ -447,6 +447,13 @@ export class ErgometerManager {
         HEART_RATE_SERVICE_UUID,
         DEVICE_INFO_SERVICE_UUID,
       ];
+      this.log(
+        'INFO',
+        'BLE-FTMS',
+        acceptAllDevices
+          ? 'Scanning all nearby Bluetooth LE devices (compatibility fallback)...'
+          : 'Requesting Bluetooth FTMS / Cycling Power Smart Ergometer (0x1826 / 0x1818)...'
+      );
       const device = await bt.requestDevice(
         acceptAllDevices
           ? { acceptAllDevices: true, optionalServices }
@@ -483,23 +490,82 @@ export class ErgometerManager {
             }
       );
 
+      const gen = ++this.bikeConnectionGen;
+      await this.disconnectBike();
+      if (gen !== this.bikeConnectionGen) return;
+
+      this.intentionalBikeDisconnect = false;
+      this.bikeReconnecting = false;
       this.bikeDevice = device;
       const deviceName = device.name || 'FTMS Smart Ergometer';
+      this.callbacks.onBikeStatusChange('connecting', `Connecting ${deviceName}…`, 'wahoo-ble');
 
       device.addEventListener('gattserverdisconnected', () => {
-        if (this.driver === 'wahoo-ble') {
-          this.log('INFO', 'BLE-FTMS', `Disconnected from ${deviceName}`);
-          this.ftmsControlChar = null;
-          this.wahooControlChar = null;
-          this.deviceInfo = null;
-          this.driver = null;
-          this.callbacks.onDeviceInfoDetected?.(null);
-          this.callbacks.onBikeStatusChange('disconnected', '', null);
+        if (this.bikeDevice !== device || this.intentionalBikeDisconnect || this.bikeReconnecting) {
+          return;
         }
+        this.log('INFO', 'BLE-FTMS', `Connection dropped on ${deviceName} — attempting silent reconnect…`);
+        this.ftmsControlChar = null;
+        this.wahooControlChar = null;
+        this.ftmsDataChar = null;
+        this.cpDataChar = null;
+        this.cscDataChar = null;
+        this.bikeReconnecting = true;
+        this.callbacks.onBikeStatusChange('connecting', `Reconnecting ${deviceName}…`, 'wahoo-ble');
+
+        void (async () => {
+          let reconnected = false;
+          for (let attempt = 1; attempt <= 3; attempt++) {
+            if (gen !== this.bikeConnectionGen || this.intentionalBikeDisconnect) return;
+            try {
+              await new Promise((r) => window.setTimeout(r, 500 * attempt));
+              if (gen !== this.bikeConnectionGen || this.intentionalBikeDisconnect) return;
+              await this.bindBluetoothErgometerGatt(device, deviceName, true);
+              reconnected = true;
+              break;
+            } catch (err) {
+              this.log(
+                'INFO',
+                'BLE-FTMS',
+                `Silent reconnect attempt ${attempt}/3 failed: ${err instanceof Error ? err.message : 'GATT error'}`
+              );
+            }
+          }
+          this.bikeReconnecting = false;
+          if (gen !== this.bikeConnectionGen || this.intentionalBikeDisconnect) return;
+          if (!reconnected) {
+            this.log('INFO', 'BLE-FTMS', `Disconnected from ${deviceName} (reconnect unsuccessful)`);
+            this.deviceInfo = null;
+            this.driver = null;
+            this.bikeDevice = null;
+            this.callbacks.onDeviceInfoDetected?.(null);
+            this.callbacks.onBikeStatusChange('disconnected', '', null);
+          } else if (this.lastLoadCommand) {
+            void this.applyTargetLoad(this.lastLoadCommand);
+          }
+        })();
       });
 
+      await this.bindBluetoothErgometerGatt(device, deviceName, false);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Bluetooth pairing cancelled or failed.';
+      this.callbacks.onBikeStatusChange('error', '', null, msg);
+      this.log('INFO', 'BLE', `Connection aborted: ${msg}`);
+    }
+  }
+
+  private async bindBluetoothErgometerGatt(
+    device: BLEDevice,
+    deviceName: string,
+    isReconnect: boolean
+  ): Promise<void> {
       const server = await device.gatt!.connect();
-      this.log('INFO', 'BLE-FTMS', `Connected to GATT server: ${deviceName}`);
+      await new Promise((r) => window.setTimeout(r, isReconnect ? 320 : 220));
+      this.log(
+        'INFO',
+        'BLE-FTMS',
+        isReconnect ? `Reconnected to GATT server: ${deviceName}` : `Connected to GATT server: ${deviceName}`
+      );
 
       // Reset session protocol flags
       this.ftmsResistanceMinRaw = 0;
@@ -701,11 +767,6 @@ export class ErgometerManager {
         'BLE',
         `Ready: ${deviceName} (Power: ${this.cpDataChar ? '0x2A63 CPS' : '0x2AD2 FTMS'}, Control: ${boundControl ? (this.shouldUseConstantTorqueMode() ? 'Constant-Torque Wingate (0x05 + 0x11)' : this.ftmsControlChar ? 'FTMS 0x2AD9' : 'Wahoo Native') : 'Read-Only'})`
       );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Bluetooth pairing cancelled or failed.';
-      this.callbacks.onBikeStatusChange('error', '', null, msg);
-      this.log('INFO', 'BLE', `Connection aborted: ${msg}`);
-    }
   }
 
   private async readDeviceInformation(server: BLEGattServer): Promise<DeviceHardwareInfo | null> {
@@ -1018,49 +1079,143 @@ export class ErgometerManager {
       return;
     }
 
-    await this.disconnectHr();
-    this.callbacks.onHrStatusChange('connecting', 'Scanning HR…');
-
+    // Call requestDevice() synchronously on user click BEFORE disconnecting any prior HR strap
+    let device: BLEDevice;
     try {
       const bt = (navigator as unknown as { bluetooth: WebBluetoothAPI }).bluetooth;
-      const device = await bt.requestDevice({
+      device = await bt.requestDevice({
         filters: [
           { services: [HEART_RATE_SERVICE_UUID] },
           { namePrefix: 'Polar' },
+          { namePrefix: 'POLAR' },
           { namePrefix: 'TICKR' },
           { namePrefix: 'Wahoo' },
           { namePrefix: 'HRM' },
           { namePrefix: 'Garmin' },
+          { namePrefix: 'GARMIN' },
           { namePrefix: 'Coospo' },
           { namePrefix: 'Scosche' },
           { namePrefix: 'COROS' },
         ],
-        optionalServices: [HEART_RATE_SERVICE_UUID],
+        optionalServices: [HEART_RATE_SERVICE_UUID, DEVICE_INFO_SERVICE_UUID, 0x180f],
       });
-
-      this.hrDevice = device;
-      const name = device.name || 'BLE Heart Rate';
-
-      device.addEventListener('gattserverdisconnected', () => {
-        this.hrChar = null;
-        this.hrDevice = null;
-        this.callbacks.onHrStatusChange('disconnected', '');
-        this.log('INFO', 'BLE-HR', `Heart rate monitor disconnected (${name})`);
-      });
-
-      const server = await device.gatt!.connect();
-      const service = await server.getPrimaryService(HEART_RATE_SERVICE_UUID);
-      const char = await service.getCharacteristic(HEART_RATE_MEASUREMENT_UUID);
-      char.addEventListener('characteristicvaluechanged', this.handleHeartRateData);
-      await char.startNotifications();
-      this.hrChar = char;
-
-      this.callbacks.onHrStatusChange('connected', name);
-      this.log('INFO', 'BLE-HR', `Subscribed to Heart Rate Measurement (0x2A37): ${name}`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'HR pairing cancelled.';
-      this.callbacks.onHrStatusChange('disconnected', '');
+      if (!this.hrDevice) {
+        this.callbacks.onHrStatusChange('disconnected', '');
+      }
       this.log('INFO', 'BLE-HR', `HR pairing cancelled: ${msg}`);
+      return;
+    }
+
+    const gen = ++this.hrConnectionGen;
+    await this.disconnectHr();
+    if (gen !== this.hrConnectionGen) return;
+
+    this.hrIntentionalDisconnect = false;
+    this.hrReconnecting = false;
+    this.hrDevice = device;
+    const name = device.name || 'BLE Heart Rate';
+    this.callbacks.onHrStatusChange('connecting', `Connecting ${name}…`);
+
+    device.addEventListener('gattserverdisconnected', () => {
+      if (this.hrDevice !== device || this.hrIntentionalDisconnect || this.hrReconnecting) return;
+      this.hrChar = null;
+      this.stopHrStaleWatchdog();
+      this.hrReconnecting = true;
+      this.callbacks.onHrStatusChange('connecting', `Reconnecting ${name}…`);
+      this.log('INFO', 'BLE-HR', `HR monitor dropped (${name}) — attempting silent reconnect…`);
+
+      void (async () => {
+        const ok = await this.handshakeHeartRateDevice(device, name, gen, true);
+        this.hrReconnecting = false;
+        if (gen !== this.hrConnectionGen || this.hrIntentionalDisconnect) return;
+        if (!ok) {
+          this.hrDevice = null;
+          this.emitReading({ heartRateBpm: 0 });
+          this.callbacks.onHrStatusChange('disconnected', '');
+          this.log('INFO', 'BLE-HR', `Heart rate monitor disconnected (${name})`);
+        }
+      })();
+    });
+
+    const ok = await this.handshakeHeartRateDevice(device, name, gen, false);
+    if (gen !== this.hrConnectionGen || this.hrIntentionalDisconnect) return;
+    if (!ok) {
+      this.hrDevice = null;
+      this.callbacks.onHrStatusChange('disconnected', '');
+      this.log('INFO', 'BLE-HR', `Heart rate handshake failed (${name})`);
+    }
+  }
+
+  private async handshakeHeartRateDevice(
+    device: BLEDevice,
+    name: string,
+    gen: number,
+    isReconnect: boolean
+  ): Promise<boolean> {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      if (gen !== this.hrConnectionGen || this.hrIntentionalDisconnect) return false;
+      try {
+        if (isReconnect) {
+          await new Promise((r) => window.setTimeout(r, 500 * attempt));
+          if (gen !== this.hrConnectionGen || this.hrIntentionalDisconnect) return false;
+        }
+        const server = await device.gatt!.connect();
+        await new Promise((r) => window.setTimeout(r, attempt === 1 ? 240 : 340));
+        if (gen !== this.hrConnectionGen || this.hrIntentionalDisconnect) return false;
+        const service = await server.getPrimaryService(HEART_RATE_SERVICE_UUID);
+        const char = await service.getCharacteristic(HEART_RATE_MEASUREMENT_UUID);
+        char.addEventListener('characteristicvaluechanged', this.handleHeartRateData);
+        await char.startNotifications();
+        this.hrChar = char;
+        this.lastHrReceivedMs = performance.now();
+        this.startHrStaleWatchdog();
+        this.callbacks.onHrStatusChange('connected', name);
+        this.log(
+          'INFO',
+          'BLE-HR',
+          `${isReconnect ? 'Reconnected' : 'Subscribed'} Heart Rate Measurement (0x2A37): ${name}`
+        );
+        return true;
+      } catch (err) {
+        try {
+          if (device.gatt?.connected) device.gatt.disconnect();
+        } catch {
+          // Ignore
+        }
+        if (attempt < 3) {
+          await new Promise((r) => window.setTimeout(r, 250 * attempt));
+        } else {
+          this.log(
+            'INFO',
+            'BLE-HR',
+            `HR attempt ${attempt}/3 failed: ${err instanceof Error ? err.message : 'GATT error'}`
+          );
+        }
+      }
+    }
+    return false;
+  }
+
+  private startHrStaleWatchdog(): void {
+    this.stopHrStaleWatchdog();
+    this.stopHrWatchdog = createPrecisionInterval(() => {
+      if (!this.hrDevice || this.hrReconnecting) return;
+      if (
+        this.lastHrReceivedMs > 0 &&
+        performance.now() - this.lastHrReceivedMs > 5000 &&
+        this.latestReading.heartRateBpm > 0
+      ) {
+        this.emitReading({ heartRateBpm: 0 });
+      }
+    }, 1000);
+  }
+
+  private stopHrStaleWatchdog(): void {
+    if (this.stopHrWatchdog) {
+      this.stopHrWatchdog();
+      this.stopHrWatchdog = null;
     }
   }
 
@@ -1072,11 +1227,15 @@ export class ErgometerManager {
     const is16Bit = (flags & 0x01) !== 0;
     const bpm = is16Bit && data.byteLength >= 3 ? data.getUint16(1, true) : data.getUint8(1);
     if (bpm > 0 && bpm < 250) {
+      this.lastHrReceivedMs = performance.now();
       this.emitReading({ heartRateBpm: bpm });
     }
   };
 
   public async disconnectHr(): Promise<void> {
+    this.hrIntentionalDisconnect = true;
+    this.hrReconnecting = false;
+    this.stopHrStaleWatchdog();
     if (this.hrChar) {
       try {
         this.hrChar.removeEventListener('characteristicvaluechanged', this.handleHeartRateData);
@@ -1090,6 +1249,8 @@ export class ErgometerManager {
       this.hrDevice.gatt.disconnect();
     }
     this.hrDevice = null;
+    this.lastHrReceivedMs = 0;
+    this.emitReading({ heartRateBpm: 0 });
     this.callbacks.onHrStatusChange('disconnected', '');
   }
 
@@ -1102,32 +1263,41 @@ export class ErgometerManager {
       return;
     }
 
-    await this.disconnectDualPowerPedals();
-    this.callbacks.onPedalStatusChange?.('connecting', 'Scanning Power Pedals…');
-
+    // Call requestDevice() synchronously on user click BEFORE disconnecting any prior device
+    let device: BLEDevice;
     try {
       const bt = (navigator as unknown as { bluetooth: WebBluetoothAPI }).bluetooth;
-      const device = await bt.requestDevice({
+      device = await bt.requestDevice({
         filters: [
           { services: [CYCLING_POWER_SERVICE_UUID] },
-          { namePrefix: 'ASSIOMA' },
-          { namePrefix: 'Assioma' },
-          { namePrefix: 'Rally' },
-          { namePrefix: 'Vector' },
-          { namePrefix: 'POWRLINK' },
-          { namePrefix: 'Stages' },
-          { namePrefix: 'Quarq' },
-          { namePrefix: 'SRM' },
-          { namePrefix: '4iiii' },
+          ...POWER_METER_NAME_PREFIXES.map((namePrefix) => ({ namePrefix })),
           { namePrefix: 'PowerTap' },
         ],
-        optionalServices: [CYCLING_POWER_SERVICE_UUID],
+        optionalServices: [
+          CYCLING_POWER_SERVICE_UUID,
+          CSC_SERVICE_UUID,
+          DEVICE_INFO_SERVICE_UUID,
+          0x180f,
+        ],
       });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Power pedal pairing cancelled.';
+      if (!this.pedalDevice) {
+        this.callbacks.onPedalStatusChange?.('disconnected', '');
+      }
+      this.log('INFO', 'BLE-PEDAL', `Power pedal pairing cancelled: ${msg}`);
+      return;
+    }
 
+    await this.disconnectDualPowerPedals();
+    const name = device.name || 'BLE Power Meter';
+    this.callbacks.onPedalStatusChange?.('connecting', `Connecting ${name}…`);
+
+    try {
       this.pedalDevice = device;
-      const name = device.name || 'BLE Power Meter';
 
       device.addEventListener('gattserverdisconnected', () => {
+        if (this.pedalDevice !== device) return;
         this.pedalChar = null;
         this.pedalDevice = null;
         this.pedalPowerW = undefined;
@@ -1138,20 +1308,51 @@ export class ErgometerManager {
         this.log('INFO', 'BLE-PEDAL', `Secondary power meter disconnected (${name})`);
       });
 
-      const server = await device.gatt!.connect();
-      const service = await server.getPrimaryService(CYCLING_POWER_SERVICE_UUID);
-      const char = await service.getCharacteristic(CYCLING_POWER_MEASUREMENT_UUID);
-      char.addEventListener('characteristicvaluechanged', this.handleDualPedalData);
-      await char.startNotifications();
-      this.pedalChar = char;
+      let connectedChar: BLECharacteristic | null = null;
+      let lastErr: unknown = null;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          const server = await device.gatt!.connect();
+          await new Promise((resolve) => window.setTimeout(resolve, attempt === 1 ? 260 : 350));
+          const service = await server.getPrimaryService(CYCLING_POWER_SERVICE_UUID);
+          const char = await service.getCharacteristic(CYCLING_POWER_MEASUREMENT_UUID);
+          char.addEventListener('characteristicvaluechanged', this.handleDualPedalData);
+          await char.startNotifications();
+          connectedChar = char;
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+          try {
+            if (device.gatt?.connected) device.gatt.disconnect();
+          } catch {
+            // Ignore
+          }
+          if (attempt < 3) {
+            await new Promise((resolve) => window.setTimeout(resolve, 250 * attempt));
+          }
+        }
+      }
+
+      if (!connectedChar) {
+        throw lastErr instanceof Error ? lastErr : new Error('Cycling Power (0x1818) handshake failed.');
+      }
+
+      this.pedalChar = connectedChar;
       this.pedalPowerW = 0;
 
       this.callbacks.onPedalStatusChange?.('connected', name);
       this.log('INFO', 'BLE-PEDAL', `Dual-recording active on Cycling Power (0x2A63): ${name}`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Power pedal pairing cancelled.';
+      const msg = err instanceof Error ? err.message : 'Power pedal handshake failed.';
+      this.pedalDevice = null;
+      this.pedalChar = null;
       this.callbacks.onPedalStatusChange?.('disconnected', '');
-      this.log('INFO', 'BLE-PEDAL', `Power pedal pairing cancelled: ${msg}`);
+      this.log(
+        'INFO',
+        'BLE-PEDAL',
+        `Power pedal connection failed (${msg}). Spin cranks to wake pedals, enable "Open Connections" in Garmin Connect, and disconnect from other devices.`
+      );
     }
   }
 
@@ -1179,15 +1380,15 @@ export class ErgometerManager {
       } else {
         const dRevs = (crankRevs - this.pedalLastCrankRevs + 65536) % 65536;
         const dTime = (crankTime - this.pedalLastCrankEventTime + 65536) % 65536;
-        if (dTime > 0) {
+        if (dRevs > 0 && dTime > 0) {
           const rpm = (dRevs / (dTime / 1024)) * 60;
-          if (rpm <= 260) {
+          if (rpm >= 10 && rpm <= 260) {
             this.pedalCadenceRpm = Number(rpm.toFixed(1));
           }
           this.pedalLastCrankRevs = crankRevs;
           this.pedalLastCrankEventTime = crankTime;
           this.pedalLastCrankTimestampMs = now;
-        } else if (now - this.pedalLastCrankTimestampMs > 2200) {
+        } else if (now - this.pedalLastCrankTimestampMs > 2500) {
           this.pedalCadenceRpm = 0;
         }
       }
@@ -1236,13 +1437,26 @@ export class ErgometerManager {
       return;
     }
 
-    await this.disconnectBike();
     const label = type === 'lode-serial' ? 'Lode Ergometer' : 'RacerMate Velotron';
+
+    // Call requestPort() synchronously on user click BEFORE disconnecting any prior ergometer
+    let port: SerialPortLike;
+    try {
+      const serial = (navigator as unknown as { serial: WebSerialAPI }).serial;
+      port = await serial.requestPort();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Serial port connection cancelled.';
+      if (!this.driver) {
+        this.callbacks.onBikeStatusChange('disconnected', '', null);
+      }
+      this.log('INFO', 'SERIAL', `Serial port chooser cancelled: ${msg}`);
+      return;
+    }
+
+    await this.disconnectBike();
     this.callbacks.onBikeStatusChange('connecting', `Opening ${label}…`, type);
 
     try {
-      const serial = (navigator as unknown as { serial: WebSerialAPI }).serial;
-      const port = await serial.requestPort();
       await port.open({
         baudRate: this.calibration.serialBaudRate,
         dataBits: 8,
@@ -1884,6 +2098,8 @@ export class ErgometerManager {
   }
 
   public async disconnectBike(): Promise<void> {
+    this.intentionalBikeDisconnect = true;
+    this.bikeReconnecting = false;
     this.stopDynamicTorqueLoop();
     if (this.simTimer !== null) {
       clearInterval(this.simTimer);

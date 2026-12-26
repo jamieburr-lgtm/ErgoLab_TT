@@ -20,6 +20,7 @@ import {
   Gauge,
   GitCompare,
   Heart,
+  Keyboard,
   Layers,
   Lock,
   Maximize2,
@@ -79,6 +80,7 @@ import type {
   TrialTargetMode,
 } from './types/ergometer';
 import { ErgometerManager } from './services/ergometerManager';
+import { createPrecisionInterval } from './utils/precisionTimer';
 import { kgToLbs, lbsToKg } from './utils/wingatePhysics';
 import {
   DEFAULT_GHOST_PACER_CONFIG,
@@ -355,6 +357,8 @@ export default function App() {
     null
   );
   const [showBorgKeypad, setShowBorgKeypad] = useState(false);
+  const [showShortcutsModal, setShowShortcutsModal] = useState(false);
+  const subjectIdInputRef = useRef<HTMLInputElement | null>(null);
   const firedRpePromptsRef = useRef<Set<string>>(new Set());
 
   // Study Protocol Lock ("Freeze Config" across multi-visit studies)
@@ -466,7 +470,7 @@ export default function App() {
   const ttPowerSumRef = useRef<number>(0);
   const ttSpeedSumRef = useRef<number>(0);
   const ttSampleCountRef = useRef<number>(0);
-  const timerRef = useRef<number | null>(null);
+  const timerRef = useRef<(() => void) | null>(null);
 
   // Latest state refs for callbacks
   const trialConfigRef = useRef(trialConfig);
@@ -864,7 +868,7 @@ export default function App() {
   const finalizeTrial = useCallback(
     (saveSession: boolean) => {
       if (timerRef.current !== null) {
-        window.clearInterval(timerRef.current);
+        timerRef.current();
         timerRef.current = null;
       }
 
@@ -1162,12 +1166,13 @@ export default function App() {
     applyStageErgometerLoad(0, startGear, gradePctRef.current);
 
     if (timerRef.current !== null) {
-      window.clearInterval(timerRef.current);
+      timerRef.current();
+      timerRef.current = null;
     }
 
-    timerRef.current = window.setInterval(() => {
+    timerRef.current = createPrecisionInterval(() => {
       const tickNow = Date.now();
-      const dtSec = Math.min(0.25, Math.max(0.01, (tickNow - lastTickMsRef.current) / 1000));
+      const dtSec = Math.min(5.0, Math.max(0.01, (tickNow - lastTickMsRef.current) / 1000));
       lastTickMsRef.current = tickNow;
 
       const stagesNow = activeStagesRef.current;
@@ -1420,7 +1425,7 @@ export default function App() {
 
   const handleResetTrial = useCallback(() => {
     if (timerRef.current !== null) {
-      window.clearInterval(timerRef.current);
+      timerRef.current();
       timerRef.current = null;
     }
     ergometerRef.current?.setTestRunningState(false);
@@ -1647,7 +1652,7 @@ export default function App() {
   // Cleanup timer on unmount
   useEffect(() => {
     return () => {
-      if (timerRef.current !== null) window.clearInterval(timerRef.current);
+      if (timerRef.current !== null) timerRef.current();
       if (popupTimeoutRef.current !== null) window.clearTimeout(popupTimeoutRef.current);
     };
   }, []);
@@ -2119,16 +2124,34 @@ export default function App() {
     showDualNotice(null);
   }, [showDualNotice]);
 
-  // Researcher Console Keyboard Shortcuts (ArrowUp/Down shift gears, Space start/skip, F HUD, M Mute)
+  // Researcher Console Keyboard Shortcuts (ArrowUp/Down shift gears, Space start/skip, F HUD, M/A Mute, R RPE, E Marker, L Lactate, ? Help)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && showShortcutsModal) {
+        e.preventDefault();
+        setShowShortcutsModal(false);
+        return;
+      }
       if (athleteHudOpen || hardwareModalOpen || torqueVerifyOpen || aboutModalTab || labGuideOpen) {
         return;
       }
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) {
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
         return;
       }
+      if (e.key === '?' || (e.shiftKey && e.code === 'Slash')) {
+        e.preventDefault();
+        setShowShortcutsModal((v) => !v);
+        return;
+      }
+      if (showShortcutsModal) return;
+
       if (e.key === 'ArrowUp' || e.key === '+' || e.key === '=' || e.key === ']') {
         e.preventDefault();
         handleShiftUp();
@@ -2142,7 +2165,7 @@ export default function App() {
       } else if (e.code === 'KeyF') {
         e.preventDefault();
         setAthleteHudOpen(true);
-      } else if (e.code === 'KeyM') {
+      } else if (e.code === 'KeyM' || e.code === 'KeyA') {
         e.preventDefault();
         setAudioEnabled((a) => !a);
       } else if (e.code === 'KeyR' && view === 'console' && testStateRef.current === 'running') {
@@ -2159,6 +2182,7 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    showShortcutsModal,
     athleteHudOpen,
     hardwareModalOpen,
     torqueVerifyOpen,
@@ -2338,6 +2362,86 @@ export default function App() {
   }, [missingRequiredFields.length, startAttemptedInvalid]);
 
   const safeWeightKg = hasValidWeight ? subject.weightKg : 74;
+  const safeWeightKgRef = useRef(safeWeightKg);
+  safeWeightKgRef.current = safeWeightKg;
+  const torqueVerifyRunningRef = useRef(torqueVerifyRunning);
+  torqueVerifyRunningRef.current = torqueVerifyRunning;
+
+  // Memoized calibration / power-pedal cross-check callbacks so high-frequency live telemetry
+  // renders never recreate props or starve verification sampling intervals.
+  const handleCloseTorqueVerify = useCallback(() => {
+    if (!torqueVerifyRunningRef.current) setTorqueVerifyOpen(false);
+  }, []);
+
+  const handleStartVerificationLoad = useCallback((targetTorqueNm: number, monarkKp: number) => {
+    ergometerRef.current?.setCalibrationVerificationMode(true);
+    void ergometerRef.current?.applyTargetLoad({
+      mode: 'torque',
+      torqueNm: targetTorqueNm,
+      monarkKp,
+      targetWatts: 0,
+      stageType: 'sprint',
+      subjectWeightKg: safeWeightKgRef.current,
+    });
+  }, []);
+
+  const handleSetVerificationErgWatts = useCallback((watts: number) => {
+    void ergometerRef.current?.applyTargetLoad({
+      mode: 'watts',
+      torqueNm: 0,
+      monarkKp: 0,
+      targetWatts: watts,
+      stageType: 'warmup',
+      subjectWeightKg: safeWeightKgRef.current,
+    });
+  }, []);
+
+  const handleStopVerificationLoad = useCallback(() => {
+    ergometerRef.current?.setCalibrationVerificationMode(false);
+    void ergometerRef.current?.applyTargetLoad({
+      mode: 'watts',
+      torqueNm: 0,
+      monarkKp: 0,
+      targetWatts: 60,
+      stageType: 'cooldown',
+      subjectWeightKg: safeWeightKgRef.current,
+    });
+  }, []);
+
+  const handleApplyCalibratedGain = useCallback(
+    (newGain: number, summary: TorqueVerificationSummary) => {
+      setCalibration((prev) => ({ ...prev, wahooResistanceGainPctPerNm: newGain }));
+      setLastVerification(summary);
+      lastVerificationRef.current = summary;
+      saveStoredTorqueVerification(summary);
+    },
+    []
+  );
+
+  const handleRecordVerification = useCallback((summary: TorqueVerificationSummary) => {
+    setLastVerification(summary);
+    lastVerificationRef.current = summary;
+    saveStoredTorqueVerification(summary);
+  }, []);
+
+  const handleRecordPedalCheck = useCallback((summary: PowerPedalCheckSummary) => {
+    setLastPedalCheck(summary);
+    lastPedalCheckRef.current = summary;
+    saveStoredPedalCheck(summary);
+  }, []);
+
+  const handleConnectErgometerFromVerification = useCallback(() => {
+    void ergometerRef.current?.connectWahooBluetooth(false);
+  }, []);
+
+  const handleConnectSimulatorFromVerification = useCallback(() => {
+    void ergometerRef.current?.connectSimulator();
+  }, []);
+
+  const handleVerificationRunningChange = useCallback((running: boolean) => {
+    setTorqueVerifyRunning(running);
+    ergometerRef.current?.setCalibrationVerificationMode(running);
+  }, []);
 
   // Saved Athlete Roster & Pre-Post Carry-Over Handlers
   const handleSelectRosterAthlete = (rosterId: string) => {
@@ -2355,7 +2459,7 @@ export default function App() {
     });
   };
 
-  const handleClearNewAthlete = () => {
+  const handleClearNewAthlete = useCallback(() => {
     setSelectedRosterId('');
     setMatchedPreSessionId('');
     setStartAttemptedInvalid(false);
@@ -2374,7 +2478,25 @@ export default function App() {
       sex: 'M',
       ageYears: undefined,
     }));
-  };
+  }, []);
+
+  /**
+   * One-click "Next Participant (Same Protocol)" quick-start:
+   * Preserves the active protocol, course, HUD blinding, and ergometer setup, resets any
+   * finished trial state, clears participant identifiers, expands the Athlete panel, and
+   * focuses the Subject ID field for rapid lab turnover between participants.
+   */
+  const handleNextParticipantSameProtocol = useCallback(() => {
+    if (testStateRef.current === 'running') return;
+    handleResetTrial();
+    handleClearNewAthlete();
+    setCollapsedPanels((prev) => (prev.athlete ? { ...prev, athlete: false } : prev));
+    setView('console');
+    window.requestAnimationFrame(() => {
+      subjectIdInputRef.current?.focus();
+      subjectIdInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+  }, [handleResetTrial, handleClearNewAthlete]);
 
   const handleSelectPreTestMatch = (sessionId: string) => {
     setMatchedPreSessionId(sessionId);
@@ -3208,12 +3330,12 @@ export default function App() {
                         <button
                           type="button"
                           disabled={testState === 'running'}
-                          onClick={handleClearNewAthlete}
-                          title="Clear fields for a new participant"
+                          onClick={handleNextParticipantSameProtocol}
+                          title="Keep current protocol & blinding, clear athlete fields, and jump to Subject ID"
                           className="inline-flex items-center gap-1 text-[11px] text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-200 disabled:opacity-40"
                         >
                           <UserPlus className="w-3 h-3" />
-                          New
+                          Next Subject
                         </button>
                         <button
                           type="button"
@@ -3442,6 +3564,7 @@ export default function App() {
                       Subject ID {idOnlyMode && <span className="text-rose-500">*</span>}
                     </label>
                     <input
+                      ref={subjectIdInputRef}
                       type="text"
                       placeholder={
                         idOnlyMode ? 'Required de-identified code (e.g. SUB-014)' : 'e.g. TT-001'
@@ -5493,6 +5616,17 @@ export default function App() {
                             Try 60s Demo
                           </button>
                         )}
+                        {testState === 'completed' && (
+                          <button
+                            type="button"
+                            onClick={handleNextParticipantSameProtocol}
+                            title="Keep this exact protocol & blinding, clear athlete fields, and jump to Subject ID"
+                            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-900 text-xs font-medium text-neutral-900 dark:text-white hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors"
+                          >
+                            <UserPlus className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                            Next Participant
+                          </button>
+                        )}
                         {testState === 'completed' && selectedSession && (
                           <button
                             type="button"
@@ -5534,17 +5668,20 @@ export default function App() {
                         </button>
                       </>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => setShowShortcutsModal(true)}
+                      title="Keyboard shortcuts (?)"
+                      aria-label="Open keyboard shortcuts reference"
+                      className="inline-flex items-center justify-center p-2 rounded-md border border-neutral-200 dark:border-neutral-800 text-neutral-500 hover:text-neutral-900 dark:hover:text-white hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors"
+                    >
+                      <Keyboard className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 </div>
 
-                {/* Compact Pre-Flight Readiness Strip for Lab / Student Testers */}
+                {/* Compact Pre-Test Readiness Strip for Lab / Student Testers */}
                 {testState !== 'running' && (() => {
-                  const hasBikeFit = Boolean(
-                    subject.saddleHeightCm ||
-                      subject.saddleForeAftCm ||
-                      subject.handlebarHeightCm ||
-                      subject.handlebarReachCm
-                  );
                   const isRealTrainer = bikeState === 'connected' && activeDriver !== 'simulator';
                   const hudLabel = summarizeHudCondition(hudVisibility);
                   const latestQcDate =
@@ -5553,20 +5690,38 @@ export default function App() {
                         ? lastPedalCheck.completedAtIso
                         : lastVerification.verifiedAtIso
                       : lastPedalCheck?.completedAtIso || lastVerification?.verifiedAtIso || null;
-                  const qcLabel = lastPedalCheck
-                    ? `Pedal ${lastPedalCheck.meanBiasPct >= 0 ? '+' : ''}${lastPedalCheck.meanBiasPct.toFixed(1)}% (${lastPedalCheck.completedAtIso.slice(5, 10)})`
-                    : lastVerification
-                      ? `Torque ${lastVerification.errorPct >= 0 ? '+' : ''}${lastVerification.errorPct.toFixed(1)}% (${lastVerification.verifiedAtIso.slice(5, 10)})`
-                      : 'No QC Logged';
+
+                  const qcAgeMs = latestQcDate
+                    ? Math.max(0, Date.now() - new Date(latestQcDate).getTime())
+                    : null;
+                  const qcVerifiedToday = qcAgeMs !== null && qcAgeMs <= 24 * 60 * 60 * 1000;
+                  const qcAgeLabel = (() => {
+                    if (qcAgeMs === null) return 'Not verified today';
+                    const mins = Math.floor(qcAgeMs / 60000);
+                    if (mins < 1) return 'Verified just now';
+                    if (mins < 60) return `Verified ${mins}m ago`;
+                    const hrs = Math.floor(mins / 60);
+                    if (hrs < 24) return `Verified ${hrs}h ago`;
+                    return 'Not verified today';
+                  })();
+
                   return (
-                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 text-[11px]">
-                      <div
-                        className={`rounded-md px-2.5 py-1.5 border flex items-center gap-1.5 min-w-0 ${
+                    <div className="grid grid-cols-2 lg:grid-cols-5 gap-2 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCollapsedPanels((prev) =>
+                            prev.athlete ? { ...prev, athlete: false } : prev
+                          );
+                          window.requestAnimationFrame(() => subjectIdInputRef.current?.focus());
+                        }}
+                        title="Jump to Athlete Profile / Subject ID"
+                        className={`rounded-md px-2.5 py-1.5 border flex items-center gap-1.5 min-w-0 text-left transition-colors ${
                           missingRequiredFields.length === 0
                             ? 'border-emerald-500/30 bg-emerald-500/8 text-emerald-700 dark:text-emerald-300'
                             : startAttemptedInvalid
                               ? 'border-rose-500/45 bg-rose-500/10 text-rose-700 dark:text-rose-300'
-                              : 'border-amber-500/35 bg-amber-500/8 text-amber-800 dark:text-amber-300'
+                              : 'border-amber-500/35 bg-amber-500/8 text-amber-800 dark:text-amber-300 hover:bg-amber-500/15'
                         }`}
                       >
                         {missingRequiredFields.length === 0 ? (
@@ -5579,7 +5734,7 @@ export default function App() {
                             ? `${subject.name || subject.subjectId}${subject.visitCondition ? ` · ${subject.visitCondition}` : ''}`
                             : `Missing: ${missingRequiredFields.join(', ')}`}
                         </span>
-                      </div>
+                      </button>
 
                       <button
                         type="button"
@@ -5601,6 +5756,40 @@ export default function App() {
                         </span>
                       </button>
 
+                      <button
+                        type="button"
+                        onClick={() =>
+                          hrState === 'connected'
+                            ? setHardwareModalOpen(true)
+                            : void ergometerRef.current?.connectHeartRateMonitor()
+                        }
+                        title={
+                          hrState === 'connected'
+                            ? `Heart rate connected (${hrName}) — click for Hardware settings`
+                            : 'Click to pair a Bluetooth Heart Rate monitor'
+                        }
+                        className={`rounded-md px-2.5 py-1.5 border flex items-center gap-1.5 min-w-0 text-left transition-colors ${
+                          hrState === 'connected'
+                            ? 'border-emerald-500/30 bg-emerald-500/8 text-emerald-700 dark:text-emerald-300'
+                            : 'border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900/60 text-neutral-600 dark:text-neutral-400 hover:border-neutral-300 dark:hover:border-neutral-700'
+                        }`}
+                      >
+                        <Heart
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            hrState === 'connected'
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-neutral-400'
+                          }`}
+                        />
+                        <span className="truncate">
+                          {hrState === 'connected'
+                            ? hrName
+                            : hrState === 'connecting'
+                              ? 'Pairing HR…'
+                              : 'Pair HR (Optional)'}
+                        </span>
+                      </button>
+
                       <div className="rounded-md px-2.5 py-1.5 border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900/60 text-neutral-700 dark:text-neutral-300 flex items-center gap-1.5 min-w-0">
                         <Eye className="w-3.5 h-3.5 shrink-0 text-neutral-400" />
                         <span className="truncate" title={`Athlete HUD feedback: ${hudLabel}`}>
@@ -5616,19 +5805,14 @@ export default function App() {
                             ? `Last QC check on ${new Date(latestQcDate).toLocaleString()} — click to run Torque or Power Pedal QC`
                             : 'Run Torque Verification or Power Pedal Cross-Check to stamp QC onto exports'
                         }
-                        className="rounded-md px-2.5 py-1.5 border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900/60 text-neutral-700 dark:text-neutral-300 hover:border-neutral-300 dark:hover:border-neutral-700 flex items-center gap-1.5 min-w-0 text-left transition-colors"
+                        className={`rounded-md px-2.5 py-1.5 border flex items-center gap-1.5 min-w-0 text-left transition-colors ${
+                          qcVerifiedToday
+                            ? 'border-emerald-500/30 bg-emerald-500/8 text-emerald-700 dark:text-emerald-300'
+                            : 'border-amber-500/35 bg-amber-500/8 text-amber-800 dark:text-amber-300 hover:bg-amber-500/15'
+                        }`}
                       >
-                        <ShieldCheck
-                          className={`w-3.5 h-3.5 shrink-0 ${
-                            latestQcDate
-                              ? 'text-emerald-600 dark:text-emerald-400'
-                              : 'text-neutral-400'
-                          }`}
-                        />
-                        <span className="truncate">
-                          {hasBikeFit ? 'Fit OK · ' : ''}
-                          {qcLabel}
-                        </span>
+                        <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">QC: {qcAgeLabel}</span>
                       </button>
                     </div>
                   );
@@ -6337,8 +6521,6 @@ export default function App() {
         onDisconnectBike={() => void ergometerRef.current?.disconnectBike()}
         onConnectHr={() => void ergometerRef.current?.connectHeartRateMonitor()}
         onDisconnectHr={() => void ergometerRef.current?.disconnectHr()}
-        onConnectDualPedals={() => void ergometerRef.current?.connectDualPowerPedals()}
-        onDisconnectDualPedals={() => void ergometerRef.current?.disconnectDualPowerPedals()}
         commandLogs={commandLogs}
         onClearLogs={() => setCommandLogs([])}
         onOpenTorqueVerification={() => {
@@ -6381,9 +6563,7 @@ export default function App() {
 
       <TorqueVerificationModal
         isOpen={torqueVerifyOpen}
-        onClose={() => {
-          if (!torqueVerifyRunning) setTorqueVerifyOpen(false);
-        }}
+        onClose={handleCloseTorqueVerify}
         bikeState={bikeState}
         bikeName={bikeName}
         activeDriver={activeDriver}
@@ -6391,59 +6571,15 @@ export default function App() {
         subjectWeightKg={safeWeightKg}
         resistanceFactorPct={7.5}
         calibration={calibration}
-        onStartVerificationLoad={(targetTorqueNm, monarkKp) => {
-          ergometerRef.current?.setCalibrationVerificationMode(true);
-          void ergometerRef.current?.applyTargetLoad({
-            mode: 'torque',
-            torqueNm: targetTorqueNm,
-            monarkKp,
-            targetWatts: 0,
-            stageType: 'sprint',
-            subjectWeightKg: safeWeightKg,
-          });
-        }}
-        onSetVerificationErgWatts={(watts) => {
-          void ergometerRef.current?.applyTargetLoad({
-            mode: 'watts',
-            torqueNm: 0,
-            monarkKp: 0,
-            targetWatts: watts,
-            stageType: 'warmup',
-            subjectWeightKg: safeWeightKg,
-          });
-        }}
-        onStopVerificationLoad={() => {
-          ergometerRef.current?.setCalibrationVerificationMode(false);
-          void ergometerRef.current?.applyTargetLoad({
-            mode: 'watts',
-            torqueNm: 0,
-            monarkKp: 0,
-            targetWatts: 60,
-            stageType: 'cooldown',
-            subjectWeightKg: safeWeightKg,
-          });
-        }}
-        onApplyCalibratedGain={(newGain, summary) => {
-          setCalibration((prev) => ({ ...prev, wahooResistanceGainPctPerNm: newGain }));
-          setLastVerification(summary);
-          lastVerificationRef.current = summary;
-          saveStoredTorqueVerification(summary);
-        }}
-        onRecordVerification={(summary) => {
-          setLastVerification(summary);
-          lastVerificationRef.current = summary;
-          saveStoredTorqueVerification(summary);
-        }}
-        onRecordPedalCheck={(summary) => {
-          setLastPedalCheck(summary);
-          lastPedalCheckRef.current = summary;
-          saveStoredPedalCheck(summary);
-        }}
-        onConnectSimulator={() => void ergometerRef.current?.connectSimulator()}
-        onRunningChange={(running) => {
-          setTorqueVerifyRunning(running);
-          ergometerRef.current?.setCalibrationVerificationMode(running);
-        }}
+        onStartVerificationLoad={handleStartVerificationLoad}
+        onSetVerificationErgWatts={handleSetVerificationErgWatts}
+        onStopVerificationLoad={handleStopVerificationLoad}
+        onApplyCalibratedGain={handleApplyCalibratedGain}
+        onRecordVerification={handleRecordVerification}
+        onRecordPedalCheck={handleRecordPedalCheck}
+        onConnectErgometer={handleConnectErgometerFromVerification}
+        onConnectSimulator={handleConnectSimulatorFromVerification}
+        onRunningChange={handleVerificationRunningChange}
       />
 
       <AboutLabModal
@@ -6461,6 +6597,63 @@ export default function App() {
         onClose={() => setLabGuideOpen(false)}
         labBranding={labBranding}
       />
+
+      {showShortcutsModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-xs p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="shortcuts-modal-title"
+          onClick={() => setShowShortcutsModal(false)}
+        >
+          <div
+            className="w-full max-w-md bg-white dark:bg-[#141418] border border-neutral-200 dark:border-neutral-800 rounded-lg shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-4 py-3 border-b border-neutral-200 dark:border-neutral-800">
+              <div className="flex items-center gap-2">
+                <Keyboard className="w-4 h-4 text-[#9B1B2B] dark:text-[#E64559]" />
+                <h2
+                  id="shortcuts-modal-title"
+                  className="text-sm font-semibold text-neutral-900 dark:text-neutral-100"
+                >
+                  Researcher Keyboard Shortcuts
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowShortcutsModal(false)}
+                className="p-1 rounded text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                aria-label="Close keyboard shortcuts"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-2 text-xs">
+              {[
+                { keys: '↑ / ↓  or  + / -', desc: 'Shift virtual gear up / down' },
+                { keys: 'Space', desc: 'Start Time Trial (idle) or Skip Phase (live)' },
+                { keys: 'F', desc: 'Open 3D Athlete HUD' },
+                { keys: 'A  or  M', desc: 'Toggle audio countdown & transition cues' },
+                { keys: 'R', desc: 'Toggle Borg RPE keypad (during live trial)' },
+                { keys: 'E', desc: 'Drop quick Event Marker (during live trial)' },
+                { keys: 'L', desc: 'Log Blood Lactate marker (during live trial)' },
+                { keys: '?', desc: 'Show or hide this shortcut reference' },
+              ].map((row) => (
+                <div
+                  key={row.keys}
+                  className="flex items-center justify-between gap-3 py-1.5 border-b border-neutral-100 dark:border-neutral-800/70 last:border-b-0"
+                >
+                  <span className="text-neutral-700 dark:text-neutral-300">{row.desc}</span>
+                  <kbd className="px-2 py-0.5 rounded bg-neutral-100 dark:bg-neutral-900 border border-neutral-300 dark:border-neutral-700 font-mono text-[11px] text-neutral-900 dark:text-neutral-100 whitespace-nowrap">
+                    {row.keys}
+                  </kbd>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

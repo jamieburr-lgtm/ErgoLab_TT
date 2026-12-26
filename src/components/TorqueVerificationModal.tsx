@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, Gauge, Play, RotateCcw, Scale, Square, X } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Bluetooth, CheckCircle2, Gauge, Play, RotateCcw, Scale, Square, X } from 'lucide-react';
 import type {
   ConnectionState,
   ErgometerCalibration,
@@ -8,9 +8,14 @@ import type {
   PowerPedalCheckSummary,
   TorqueVerificationSummary,
 } from '../types/ergometer';
+import { ReferencePowerMeterManager, computePedalTorqueNm } from '../services/referencePowerMeter';
 import { calculateWingateLoad, torqueToWahooResistancePct } from '../utils/wingatePhysics';
+import { createPrecisionInterval } from '../utils/precisionTimer';
 import { labAudio } from '../utils/audioCues';
-import { PowerPedalCrossCheckPanel } from './PowerPedalCrossCheckPanel';
+import {
+  PowerPedalCrossCheckPanel,
+  type ReferencePedalLiveSnapshot,
+} from './PowerPedalCrossCheckPanel';
 
 interface TorqueVerificationModalProps {
   isOpen: boolean;
@@ -28,6 +33,7 @@ interface TorqueVerificationModalProps {
   onApplyCalibratedGain: (newGain: number, summary: TorqueVerificationSummary) => void;
   onRecordVerification?: (summary: TorqueVerificationSummary) => void;
   onRecordPedalCheck?: (summary: PowerPedalCheckSummary) => void;
+  onConnectErgometer?: () => void;
   onConnectSimulator: () => void;
   onRunningChange: (running: boolean) => void;
 }
@@ -55,11 +61,13 @@ export const TorqueVerificationModal: React.FC<TorqueVerificationModalProps> = (
   onApplyCalibratedGain,
   onRecordVerification,
   onRecordPedalCheck,
+  onConnectErgometer,
   onConnectSimulator,
   onRunningChange,
 }) => {
   const [activeTab, setActiveTab] = useState<'torque' | 'pedal-check'>('torque');
   const [pedalCheckRunning, setPedalCheckRunning] = useState(false);
+  const [refSnapshot, setRefSnapshot] = useState<ReferencePedalLiveSnapshot | null>(null);
 
   // Default 20s rapid pre-test verification (5s ramp-in + 15s steady-state) with optional 60s extended QC check
   const [totalDurationSec, setTotalDurationSec] = useState<60 | 20>(20);
@@ -77,13 +85,30 @@ export const TorqueVerificationModal: React.FC<TorqueVerificationModalProps> = (
   const samplesRef = useRef<VerificationSample[]>([]);
   const lastBeepRef = useRef<number | null>(null);
 
+  // Store callback props in refs so high-frequency telemetry renders never restart intervals
+  const onStartLoadRef = useRef(onStartVerificationLoad);
+  onStartLoadRef.current = onStartVerificationLoad;
+  const onStopLoadRef = useRef(onStopVerificationLoad);
+  onStopLoadRef.current = onStopVerificationLoad;
+  const onApplyGainRef = useRef(onApplyCalibratedGain);
+  onApplyGainRef.current = onApplyCalibratedGain;
+  const onRecordVerificationRef = useRef(onRecordVerification);
+  onRecordVerificationRef.current = onRecordVerification;
+  const onRunningChangeRef = useRef(onRunningChange);
+  onRunningChangeRef.current = onRunningChange;
+
+  const handleReferenceSnapshotChange = useCallback((snapshot: ReferencePedalLiveSnapshot) => {
+    setRefSnapshot(snapshot);
+  }, []);
+
+  const bleSupported = ReferencePowerMeterManager.isWebBluetoothSupported();
+
   const loadCalc = useMemo(
     () => calculateWingateLoad(subjectWeightKg, resistanceFactorPct),
     [subjectWeightKg, resistanceFactorPct]
   );
 
-  // Use 50% of full Wingate sprint torque for a comfortable 60-second steady-state 90 RPM verification
-  // (e.g., for 75kg @ 7.5% BW = 52.7 N·m full sprint -> ~26.4 N·m steady check = ~249 W @ 90 RPM)
+  // Use 50% of full Wingate sprint torque for a comfortable steady-state 90 RPM verification
   const verificationTorqueNm = Number((loadCalc.crankTorqueNm * 0.5).toFixed(2));
   const verificationKp = Number((loadCalc.monarkKp * 0.5).toFixed(3));
   const expectedWattsAt90Rpm = Math.round((verificationTorqueNm * 2 * Math.PI * 90) / 60);
@@ -94,22 +119,30 @@ export const TorqueVerificationModal: React.FC<TorqueVerificationModalProps> = (
   );
 
   useEffect(() => {
-    onRunningChange(status === 'running' || pedalCheckRunning);
-  }, [status, pedalCheckRunning, onRunningChange]);
+    onRunningChangeRef.current(status === 'running' || pedalCheckRunning);
+  }, [status, pedalCheckRunning]);
 
   // Ensure bike is unloaded if modal closes while running
   useEffect(() => {
     if (!isOpen && (status === 'running' || pedalCheckRunning)) {
       setStatus('idle');
       setPedalCheckRunning(false);
-      onStopVerificationLoad();
+      onStopLoadRef.current();
     }
-  }, [isOpen, status, pedalCheckRunning, onStopVerificationLoad]);
+  }, [isOpen, status, pedalCheckRunning]);
 
+  // Reset reference snapshot when modal unmounts/closes
+  useEffect(() => {
+    if (!isOpen) {
+      setRefSnapshot(null);
+    }
+  }, [isOpen]);
+
+  // 5 Hz Torque Verification sampling loop (Web Worker-backed precision timer)
   useEffect(() => {
     if (status !== 'running') return;
 
-    const timer = window.setInterval(() => {
+    const stopTimer = createPrecisionInterval(() => {
       const now = performance.now();
       const elapsed = (now - startMsRef.current) / 1000;
       const reading = liveRef.current;
@@ -136,9 +169,9 @@ export const TorqueVerificationModal: React.FC<TorqueVerificationModalProps> = (
       }
 
       if (elapsed >= totalDurationSec) {
-        window.clearInterval(timer);
+        stopTimer();
         setElapsedSec(totalDurationSec);
-        onStopVerificationLoad();
+        onStopLoadRef.current();
         labAudio.playConfirmationChime();
 
         const collected = samplesRef.current;
@@ -169,7 +202,7 @@ export const TorqueVerificationModal: React.FC<TorqueVerificationModalProps> = (
           applied: false,
         };
         setResult(completedSummary);
-        onRecordVerification?.(completedSummary);
+        onRecordVerificationRef.current?.(completedSummary);
         setStatus('complete');
         return;
       }
@@ -177,15 +210,13 @@ export const TorqueVerificationModal: React.FC<TorqueVerificationModalProps> = (
       setElapsedSec(elapsed);
     }, 200);
 
-    return () => window.clearInterval(timer);
+    return () => stopTimer();
   }, [
     status,
     totalDurationSec,
     rampSec,
     verificationTorqueNm,
     calibration.wahooResistanceGainPctPerNm,
-    onStopVerificationLoad,
-    onRecordVerification,
   ]);
 
   if (!isOpen) return null;
@@ -199,7 +230,7 @@ export const TorqueVerificationModal: React.FC<TorqueVerificationModalProps> = (
     setElapsedSec(0);
     lastBeepRef.current = null;
     startMsRef.current = performance.now();
-    onStartVerificationLoad(verificationTorqueNm, verificationKp);
+    onStartLoadRef.current(verificationTorqueNm, verificationKp);
     setStatus('running');
     labAudio.playStageTransition();
   };
@@ -207,13 +238,13 @@ export const TorqueVerificationModal: React.FC<TorqueVerificationModalProps> = (
   const handleAbort = () => {
     setStatus('idle');
     setElapsedSec(0);
-    onStopVerificationLoad();
+    onStopLoadRef.current();
   };
 
   const handleApply = () => {
     if (!result) return;
     const appliedSummary: TorqueVerificationSummary = { ...result, applied: true };
-    onApplyCalibratedGain(result.recommendedGainPctPerNm, appliedSummary);
+    onApplyGainRef.current(result.recommendedGainPctPerNm, appliedSummary);
     setResult(appliedSummary);
     setAppliedBanner(true);
     labAudio.playConfirmationChime();
@@ -227,6 +258,11 @@ export const TorqueVerificationModal: React.FC<TorqueVerificationModalProps> = (
       : 0;
   const inTargetCadenceBand = liveReading.cadenceRpm >= 85 && liveReading.cadenceRpm <= 95;
   const progressPct = Math.min(100, (elapsedSec / totalDurationSec) * 100);
+
+  const pedalsConnected = refSnapshot?.state === 'connected';
+  const refTorqueNm = pedalsConnected
+    ? computePedalTorqueNm(refSnapshot.reading.powerW, refSnapshot.reading.cadenceRpm)
+    : null;
 
   return (
     <div
@@ -302,13 +338,19 @@ export const TorqueVerificationModal: React.FC<TorqueVerificationModalProps> = (
             }`}
           >
             <Scale className="w-3.5 h-3.5" />
-            Power Pedal Check (Optional)
+            Power Pedal Check
+            {pedalsConnected && (
+              <span
+                className="w-2 h-2 rounded-full bg-emerald-500 shrink-0"
+                title={`Reference pedals paired: ${refSnapshot.deviceName}`}
+              />
+            )}
           </button>
         </div>
 
-        {/* Body */}
-        <div className="p-5 overflow-y-auto space-y-5">
-          {activeTab === 'pedal-check' ? (
+        {/* Body — keep both tabs mounted so switching tabs never disconnects paired pedals */}
+        <div className="p-5 overflow-y-auto">
+          <div className={activeTab === 'pedal-check' ? '' : 'hidden'}>
             <PowerPedalCrossCheckPanel
               bikeState={bikeState}
               bikeName={bikeName}
@@ -316,270 +358,336 @@ export const TorqueVerificationModal: React.FC<TorqueVerificationModalProps> = (
               liveReading={liveReading}
               onSetErgWatts={onSetVerificationErgWatts}
               onStopLoad={onStopVerificationLoad}
+              onConnectErgometer={onConnectErgometer}
               onConnectSimulator={onConnectSimulator}
               onRunningChange={setPedalCheckRunning}
               onCompleteCheck={onRecordPedalCheck}
+              onReferenceSnapshotChange={handleReferenceSnapshotChange}
             />
-          ) : (
-            <>
-          {/* Ergometer status notice */}
-          {bikeState !== 'connected' ? (
-            <div className="p-4 rounded-md bg-amber-500/10 border border-amber-500/30 flex flex-wrap items-center justify-between gap-3">
-              <div className="text-xs text-amber-800 dark:text-amber-300">
-                Connect your Bluetooth smart bike (or launch the Bench Simulator to preview the calibration math) before running verification.
-              </div>
-              <button
-                type="button"
-                onClick={onConnectSimulator}
-                className="px-3 py-1.5 text-xs font-semibold rounded-md bg-[#9B1B2B] hover:bg-[#B41F32] text-white whitespace-nowrap"
-              >
-                Launch Simulator
-              </button>
-            </div>
-          ) : (
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-md bg-neutral-50 dark:bg-[#0B0B0E] border border-neutral-200 dark:border-neutral-800 text-xs font-mono">
-              <span className="text-neutral-600 dark:text-neutral-300">
-                Device: <strong className="text-neutral-900 dark:text-white">{bikeName}</strong>
-              </span>
-              <span className="text-neutral-500 dark:text-neutral-400">
-                Current Gain:{' '}
-                <strong className="text-[#9B1B2B] dark:text-[#E64559]">
-                  {calibration.wahooResistanceGainPctPerNm.toFixed(3)} %/N·m
-                </strong>
-              </span>
-            </div>
-          )}
-
-          {/* Protocol Parameters & Duration Selector */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs font-mono tabular-nums">
-            <div className="p-3 rounded-md bg-neutral-50 dark:bg-[#0B0B0E] border border-neutral-200 dark:border-neutral-800">
-              <div className="text-[10px] font-sans text-neutral-500">Test Torque (50% Wingate)</div>
-              <div className="text-base font-bold text-[#9B1B2B] dark:text-[#E64559] mt-0.5">
-                {verificationTorqueNm.toFixed(1)} N·m
-              </div>
-            </div>
-            <div className="p-3 rounded-md bg-neutral-50 dark:bg-[#0B0B0E] border border-neutral-200 dark:border-neutral-800">
-              <div className="text-[10px] font-sans text-neutral-500">Expected @ 90 RPM</div>
-              <div className="text-base font-bold text-neutral-900 dark:text-neutral-100 mt-0.5">
-                {expectedWattsAt90Rpm} W
-              </div>
-            </div>
-            <div className="p-3 rounded-md bg-neutral-50 dark:bg-[#0B0B0E] border border-neutral-200 dark:border-neutral-800">
-              <div className="text-[10px] font-sans text-neutral-500">
-                {isConstantTorqueMode ? 'Control Loop' : 'Commanded Brake'}
-              </div>
-              <div className="text-base font-bold text-amber-700 dark:text-[#F5A623] mt-0.5">
-                {isConstantTorqueMode
-                  ? liveReading.commandedWatts !== undefined
-                    ? `${liveReading.commandedWatts} W`
-                    : 'τ × RPM'
-                  : `${commandedResistancePct.toFixed(1)}%`}
-              </div>
-            </div>
-            <div className="p-3 rounded-md bg-neutral-50 dark:bg-[#0B0B0E] border border-neutral-200 dark:border-neutral-800">
-              <div className="text-[10px] font-sans text-neutral-500 mb-1">Routine Duration</div>
-              <div className="inline-flex rounded border border-neutral-300 dark:border-neutral-700 overflow-hidden text-[11px]">
-                <button
-                  type="button"
-                  disabled={status === 'running'}
-                  onClick={() => setTotalDurationSec(20)}
-                  className={`px-2 py-0.5 ${
-                    totalDurationSec === 20
-                      ? 'bg-[#9B1B2B] text-white font-semibold'
-                      : 'text-neutral-500'
-                  }`}
-                >
-                  20s
-                </button>
-                <button
-                  type="button"
-                  disabled={status === 'running'}
-                  onClick={() => setTotalDurationSec(60)}
-                  className={`px-2 py-0.5 ${
-                    totalDurationSec === 60
-                      ? 'bg-[#9B1B2B] text-white font-semibold'
-                      : 'text-neutral-500'
-                  }`}
-                >
-                  60s
-                </button>
-              </div>
-            </div>
           </div>
 
-          {/* Live Readout Panel */}
-          <div className="p-4 rounded-lg bg-neutral-50 dark:bg-[#0B0B0E] border border-neutral-200 dark:border-neutral-800 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="text-xs font-semibold text-neutral-800 dark:text-neutral-200">
-                {status === 'idle' &&
-                  `Instructions: Hold a steady 85–95 RPM in your chosen virtual gear (${rampSec}s ramp-in + ${totalDurationSec - rampSec}s steady-state sample).`}
-                {status === 'running' &&
-                  (inRamp
-                    ? `PHASE 1 · RAMP-IN — Stabilize cadence at 85–95 RPM (${Math.ceil(rampSec - elapsedSec)}s)`
-                    : `PHASE 2 · MEASURING TORQUE — Hold 85–95 RPM steady (${samples.length} valid samples)`)}
-                {status === 'complete' && 'Verification Complete — Review Measured Torque vs. Target'}
-              </div>
-              <div className="text-lg font-mono font-bold tabular-nums text-[#9B1B2B] dark:text-[#F5A623]">
-                {status === 'running' ? `${remainingSec.toFixed(1)}s` : `${totalDurationSec}.0s`}
-              </div>
-            </div>
-
-            {/* Progress Bar */}
-            <div className="h-2 w-full bg-neutral-200 dark:bg-neutral-800 rounded-full overflow-hidden">
-              <div
-                className={`h-full transition-all duration-150 ${
-                  inRamp ? 'bg-[#F5A623]' : 'bg-[#9B1B2B]'
-                }`}
-                style={{ width: `${progressPct}%` }}
-              />
-            </div>
-
-            {/* Live Instruments */}
-            <div className="grid grid-cols-3 gap-3 font-mono tabular-nums">
-              <div className="p-3 rounded bg-white dark:bg-[#141418] border border-neutral-200 dark:border-neutral-800">
-                <div className="text-[10px] font-sans text-neutral-500">Measured Torque</div>
-                <div className="text-2xl font-bold text-neutral-900 dark:text-white mt-0.5">
-                  {liveReading.torqueNm.toFixed(1)}
-                  <span className="text-xs font-normal text-neutral-400 ml-1">N·m</span>
+          <div className={activeTab === 'torque' ? 'space-y-5' : 'hidden'}>
+            {/* Ergometer status notice */}
+            {bikeState !== 'connected' ? (
+              <div className="p-4 rounded-md bg-amber-500/10 border border-amber-500/30 flex flex-wrap items-center justify-between gap-3">
+                <div className="text-xs text-amber-800 dark:text-amber-300">
+                  Connect your Bluetooth smart bike (or launch the Bench Simulator to preview the calibration math) before running verification.
                 </div>
-                <div
-                  className={`text-[11px] mt-0.5 ${
-                    Math.abs(liveErrorPct) <= 3
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : 'text-amber-600 dark:text-[#F5A623]'
-                  }`}
-                >
-                  {liveErrorPct >= 0 ? '+' : ''}
-                  {liveErrorPct.toFixed(1)}% vs target
-                </div>
-              </div>
-
-              <div className="p-3 rounded bg-white dark:bg-[#141418] border border-neutral-200 dark:border-neutral-800">
-                <div className="text-[10px] font-sans text-neutral-500">Cadence (Target 85–95)</div>
-                <div
-                  className={`text-2xl font-bold mt-0.5 ${
-                    inTargetCadenceBand
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : 'text-amber-600 dark:text-[#F5A623]'
-                  }`}
-                >
-                  {liveReading.cadenceRpm.toFixed(0)}
-                  <span className="text-xs font-normal text-neutral-400 ml-1">RPM</span>
-                </div>
-                <div className="text-[11px] text-neutral-500 mt-0.5">
-                  {inTargetCadenceBand ? 'In steady band' : liveReading.cadenceRpm < 85 ? 'Spin slightly faster' : 'Ease cadence slightly'}
-                </div>
-              </div>
-
-              <div className="p-3 rounded bg-white dark:bg-[#141418] border border-neutral-200 dark:border-neutral-800">
-                <div className="text-[10px] font-sans text-neutral-500">Live Power</div>
-                <div className="text-2xl font-bold text-[#9B1B2B] dark:text-[#E64559] mt-0.5">
-                  {Math.round(liveReading.powerW)}
-                  <span className="text-xs font-normal text-neutral-400 ml-1">W</span>
-                </div>
-                <div className="text-[11px] text-neutral-500 mt-0.5">
-                  Target ~{expectedWattsAt90Rpm} W
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Calibration Result Card */}
-          {result && (
-            <div
-              className={`p-4 rounded-lg border space-y-3 ${
-                Math.abs(result.errorPct) <= 3
-                  ? 'bg-emerald-500/10 border-emerald-500/35'
-                  : 'bg-[#9B1B2B]/10 border-[#9B1B2B]/40'
-              }`}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs font-semibold text-neutral-900 dark:text-neutral-100">
-                  <CheckCircle2
-                    className={`w-4 h-4 ${
-                      Math.abs(result.errorPct) <= 3
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : 'text-[#9B1B2B] dark:text-[#E64559]'
+                <div className="flex items-center gap-2">
+                  {onConnectErgometer && (
+                    <button
+                      type="button"
+                      disabled={!bleSupported || bikeState === 'connecting'}
+                      onClick={onConnectErgometer}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-[#9B1B2B] hover:bg-[#B41F32] text-white whitespace-nowrap disabled:opacity-45"
+                    >
+                      <Bluetooth className="w-3.5 h-3.5" />
+                      Pair Ergometer
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onConnectSimulator}
+                    className={`px-3 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+                      onConnectErgometer
+                        ? 'border border-amber-500/40 text-amber-900 dark:text-amber-200 hover:bg-amber-500/15'
+                        : 'bg-[#9B1B2B] hover:bg-[#B41F32] text-white'
                     }`}
-                  />
-                  {Math.abs(result.errorPct) <= 3
-                    ? 'Within ±3% Lab Tolerance — Brake Torque Verified'
-                    : `Torque Offset Detected (${result.errorPct > 0 ? '+' : ''}${result.errorPct.toFixed(1)}%) — Gain Adjustment Recommended`}
+                  >
+                    Launch Simulator
+                  </button>
                 </div>
-                <span className="text-[11px] font-mono text-neutral-500 dark:text-neutral-400">
-                  Mean Cadence: {result.meanCadenceRpm.toFixed(1)} RPM
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-md bg-neutral-50 dark:bg-[#0B0B0E] border border-neutral-200 dark:border-neutral-800 text-xs font-mono">
+                <span className="text-neutral-600 dark:text-neutral-300">
+                  Device: <strong className="text-neutral-900 dark:text-white">{bikeName}</strong>
+                </span>
+                <span className="text-neutral-500 dark:text-neutral-400">
+                  Current Gain:{' '}
+                  <strong className="text-[#9B1B2B] dark:text-[#E64559]">
+                    {calibration.wahooResistanceGainPctPerNm.toFixed(3)} %/N·m
+                  </strong>
                 </span>
               </div>
+            )}
 
-              <div className="grid grid-cols-3 gap-3 text-xs font-mono tabular-nums">
-                <div>
-                  <div className="text-[10px] font-sans text-neutral-500">Target vs Measured</div>
-                  <div className="font-semibold text-neutral-900 dark:text-white mt-0.5">
-                    {result.targetTorqueNm.toFixed(1)} vs {result.measuredTorqueNm.toFixed(1)} N·m
+            {/* Compact Live Reference Pedals Strip (shown whenever pedals are connected) */}
+            {pedalsConnected && refSnapshot && (
+              <div className="px-3.5 py-2.5 rounded-md bg-sky-500/8 dark:bg-sky-500/10 border border-sky-500/25 space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+                    <span className="font-medium text-neutral-700 dark:text-neutral-200">
+                      Reference Pedals
+                    </span>
+                    <span className="font-mono text-[11px] text-neutral-500 dark:text-neutral-400 truncate">
+                      {refSnapshot.deviceName}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3 font-mono tabular-nums text-xs">
+                    <span className="font-semibold text-sky-700 dark:text-sky-300">
+                      {Math.round(refSnapshot.reading.powerW)} W
+                    </span>
+                    <span className="text-neutral-600 dark:text-neutral-300">
+                      {refSnapshot.reading.cadenceRpm !== null
+                        ? `${refSnapshot.reading.cadenceRpm} RPM`
+                        : '— RPM'}
+                    </span>
+                    <span className="text-neutral-700 dark:text-neutral-200 font-semibold">
+                      {refTorqueNm !== null ? `${refTorqueNm.toFixed(1)} N·m` : '— N·m'}
+                    </span>
+                    {refSnapshot.reading.leftBalancePct !== null &&
+                      refSnapshot.reading.rightBalancePct !== null && (
+                        <span className="text-neutral-500 dark:text-neutral-400">
+                          L/R {Math.round(refSnapshot.reading.leftBalancePct)}/
+                          {Math.round(refSnapshot.reading.rightBalancePct)}%
+                        </span>
+                      )}
+                    {refSnapshot.reading.isStale && (
+                      <span className="text-[10.5px] font-sans text-amber-600 dark:text-amber-400">
+                        Paused
+                      </span>
+                    )}
                   </div>
                 </div>
-                <div>
-                  <div className="text-[10px] font-sans text-neutral-500">Current Gain</div>
-                  <div className="font-semibold text-neutral-700 dark:text-neutral-300 mt-0.5">
-                    {result.previousGainPctPerNm.toFixed(3)} %/N·m
+                {!refSnapshot.isSimulated && refSnapshot.reading.packetCount === 0 && (
+                  <div className="text-[11px] text-amber-700 dark:text-amber-300">
+                    Spin cranks to wake pedals; for Garmin Rally enable Garmin Connect -&gt; Pedal Settings -&gt; Open Connections and disconnect from other devices
                   </div>
+                )}
+              </div>
+            )}
+
+            {/* Protocol Parameters & Duration Selector */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs font-mono tabular-nums">
+              <div className="p-3 rounded-md bg-neutral-50 dark:bg-[#0B0B0E] border border-neutral-200 dark:border-neutral-800">
+                <div className="text-[10px] font-sans text-neutral-500">Test Torque (50% Wingate)</div>
+                <div className="text-base font-bold text-[#9B1B2B] dark:text-[#E64559] mt-0.5">
+                  {verificationTorqueNm.toFixed(1)} N·m
                 </div>
-                <div>
-                  <div className="text-[10px] font-sans text-neutral-500">Calibrated Gain</div>
-                  <div className="font-bold text-[#9B1B2B] dark:text-[#F5A623] mt-0.5">
-                    {result.recommendedGainPctPerNm.toFixed(3)} %/N·m
-                  </div>
+              </div>
+              <div className="p-3 rounded-md bg-neutral-50 dark:bg-[#0B0B0E] border border-neutral-200 dark:border-neutral-800">
+                <div className="text-[10px] font-sans text-neutral-500">Expected @ 90 RPM</div>
+                <div className="text-base font-bold text-neutral-900 dark:text-neutral-100 mt-0.5">
+                  {expectedWattsAt90Rpm} W
+                </div>
+              </div>
+              <div className="p-3 rounded-md bg-neutral-50 dark:bg-[#0B0B0E] border border-neutral-200 dark:border-neutral-800">
+                <div className="text-[10px] font-sans text-neutral-500">
+                  {isConstantTorqueMode ? 'Control Loop' : 'Commanded Brake'}
+                </div>
+                <div className="text-base font-bold text-amber-700 dark:text-[#F5A623] mt-0.5">
+                  {isConstantTorqueMode
+                    ? liveReading.commandedWatts !== undefined
+                      ? `${liveReading.commandedWatts} W`
+                      : 'τ × RPM'
+                    : `${commandedResistancePct.toFixed(1)}%`}
+                </div>
+              </div>
+              <div className="p-3 rounded-md bg-neutral-50 dark:bg-[#0B0B0E] border border-neutral-200 dark:border-neutral-800">
+                <div className="text-[10px] font-sans text-neutral-500 mb-1">Routine Duration</div>
+                <div className="inline-flex rounded border border-neutral-300 dark:border-neutral-700 overflow-hidden text-[11px]">
+                  <button
+                    type="button"
+                    disabled={status === 'running'}
+                    onClick={() => setTotalDurationSec(20)}
+                    className={`px-2 py-0.5 ${
+                      totalDurationSec === 20
+                        ? 'bg-[#9B1B2B] text-white font-semibold'
+                        : 'text-neutral-500'
+                    }`}
+                  >
+                    20s
+                  </button>
+                  <button
+                    type="button"
+                    disabled={status === 'running'}
+                    onClick={() => setTotalDurationSec(60)}
+                    className={`px-2 py-0.5 ${
+                      totalDurationSec === 60
+                        ? 'bg-[#9B1B2B] text-white font-semibold'
+                        : 'text-neutral-500'
+                    }`}
+                  >
+                    60s
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Live Readout Panel */}
+            <div className="p-4 rounded-lg bg-neutral-50 dark:bg-[#0B0B0E] border border-neutral-200 dark:border-neutral-800 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-semibold text-neutral-800 dark:text-neutral-200">
+                  {status === 'idle' &&
+                    `Instructions: Hold a steady 85–95 RPM in your chosen virtual gear (${rampSec}s ramp-in + ${totalDurationSec - rampSec}s steady-state sample).`}
+                  {status === 'running' &&
+                    (inRamp
+                      ? `PHASE 1 · RAMP-IN — Stabilize cadence at 85–95 RPM (${Math.ceil(rampSec - elapsedSec)}s)`
+                      : `PHASE 2 · MEASURING TORQUE — Hold 85–95 RPM steady (${samples.length} valid samples)`)}
+                  {status === 'complete' && 'Verification Complete — Review Measured Torque vs. Target'}
+                </div>
+                <div className="text-lg font-mono font-bold tabular-nums text-[#9B1B2B] dark:text-[#F5A623]">
+                  {status === 'running' ? `${remainingSec.toFixed(1)}s` : `${totalDurationSec}.0s`}
                 </div>
               </div>
 
-              {isConstantTorqueMode ? (
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <div className="text-xs text-neutral-600 dark:text-neutral-300">
-                    Constant-Torque mode commands exact N·m directly via <span className="font-mono">P = τ × ω</span> — no brake % gain multiplier is needed.
+              {/* Progress Bar */}
+              <div className="h-2 w-full bg-neutral-200 dark:bg-neutral-800 rounded-full overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-150 ${
+                    inRamp ? 'bg-[#F5A623]' : 'bg-[#9B1B2B]'
+                  }`}
+                  style={{ width: `${progressPct}%` }}
+                />
+              </div>
+
+              {/* Live Instruments */}
+              <div className="grid grid-cols-3 gap-3 font-mono tabular-nums">
+                <div className="p-3 rounded bg-white dark:bg-[#141418] border border-neutral-200 dark:border-neutral-800">
+                  <div className="text-[10px] font-sans text-neutral-500">Measured Torque</div>
+                  <div className="text-2xl font-bold text-neutral-900 dark:text-white mt-0.5">
+                    {liveReading.torqueNm.toFixed(1)}
+                    <span className="text-xs font-normal text-neutral-400 ml-1">N·m</span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={handleStart}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-md border border-neutral-300 dark:border-neutral-700 text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                  <div
+                    className={`text-[11px] mt-0.5 ${
+                      Math.abs(liveErrorPct) <= 3
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-amber-600 dark:text-[#F5A623]'
+                    }`}
                   >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    Re-Run Check
-                  </button>
+                    {liveErrorPct >= 0 ? '+' : ''}
+                    {liveErrorPct.toFixed(1)}% vs target
+                  </div>
                 </div>
-              ) : appliedBanner ? (
-                <div className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
-                  Calibrated gain ({result.recommendedGainPctPerNm.toFixed(3)} %/N·m) applied and saved locally. Run one more check if desired to confirm &lt; 3% error.
-                </div>
-              ) : (
-                <div className="flex flex-wrap items-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={handleApply}
-                    className="px-3.5 py-2 text-xs font-semibold rounded-md bg-[#9B1B2B] hover:bg-[#B41F32] text-white transition-colors"
+
+                <div className="p-3 rounded bg-white dark:bg-[#141418] border border-neutral-200 dark:border-neutral-800">
+                  <div className="text-[10px] font-sans text-neutral-500">Cadence (Target 85–95)</div>
+                  <div
+                    className={`text-2xl font-bold mt-0.5 ${
+                      inTargetCadenceBand
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-amber-600 dark:text-[#F5A623]'
+                    }`}
                   >
-                    Apply Recommended Gain ({result.recommendedGainPctPerNm.toFixed(3)} %/N·m)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleStart}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-md border border-neutral-300 dark:border-neutral-700 text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    Re-Run Check
-                  </button>
+                    {liveReading.cadenceRpm.toFixed(0)}
+                    <span className="text-xs font-normal text-neutral-400 ml-1">RPM</span>
+                  </div>
+                  <div className="text-[11px] text-neutral-500 mt-0.5">
+                    {inTargetCadenceBand ? 'In steady band' : liveReading.cadenceRpm < 85 ? 'Spin slightly faster' : 'Ease cadence slightly'}
+                  </div>
                 </div>
-              )}
+
+                <div className="p-3 rounded bg-white dark:bg-[#141418] border border-neutral-200 dark:border-neutral-800">
+                  <div className="text-[10px] font-sans text-neutral-500">Live Power</div>
+                  <div className="text-2xl font-bold text-[#9B1B2B] dark:text-[#E64559] mt-0.5">
+                    {Math.round(liveReading.powerW)}
+                    <span className="text-xs font-normal text-neutral-400 ml-1">W</span>
+                  </div>
+                  <div className="text-[11px] text-neutral-500 mt-0.5">
+                    Target ~{expectedWattsAt90Rpm} W
+                  </div>
+                </div>
+              </div>
             </div>
-          )}
-            </>
-          )}
+
+            {/* Calibration Result Card */}
+            {result && (
+              <div
+                className={`p-4 rounded-lg border space-y-3 ${
+                  Math.abs(result.errorPct) <= 3
+                    ? 'bg-emerald-500/10 border-emerald-500/35'
+                    : 'bg-[#9B1B2B]/10 border-[#9B1B2B]/40'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+                    <CheckCircle2
+                      className={`w-4 h-4 ${
+                        Math.abs(result.errorPct) <= 3
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-[#9B1B2B] dark:text-[#E64559]'
+                      }`}
+                    />
+                    {Math.abs(result.errorPct) <= 3
+                      ? 'Within ±3% Lab Tolerance — Brake Torque Verified'
+                      : `Torque Offset Detected (${result.errorPct > 0 ? '+' : ''}${result.errorPct.toFixed(1)}%) — Gain Adjustment Recommended`}
+                  </div>
+                  <span className="text-[11px] font-mono text-neutral-500 dark:text-neutral-400">
+                    Mean Cadence: {result.meanCadenceRpm.toFixed(1)} RPM
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-3 gap-3 text-xs font-mono tabular-nums">
+                  <div>
+                    <div className="text-[10px] font-sans text-neutral-500">Target vs Measured</div>
+                    <div className="font-semibold text-neutral-900 dark:text-white mt-0.5">
+                      {result.targetTorqueNm.toFixed(1)} vs {result.measuredTorqueNm.toFixed(1)} N·m
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] font-sans text-neutral-500">Current Gain</div>
+                    <div className="font-semibold text-neutral-700 dark:text-neutral-300 mt-0.5">
+                      {result.previousGainPctPerNm.toFixed(3)} %/N·m
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] font-sans text-neutral-500">Calibrated Gain</div>
+                    <div className="font-bold text-[#9B1B2B] dark:text-[#F5A623] mt-0.5">
+                      {result.recommendedGainPctPerNm.toFixed(3)} %/N·m
+                    </div>
+                  </div>
+                </div>
+
+                {isConstantTorqueMode ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <div className="text-xs text-neutral-600 dark:text-neutral-300">
+                      Constant-Torque mode commands exact N·m directly via <span className="font-mono">P = τ × ω</span> — no brake % gain multiplier is needed.
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleStart}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-md border border-neutral-300 dark:border-neutral-700 text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      Re-Run Check
+                    </button>
+                  </div>
+                ) : appliedBanner ? (
+                  <div className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                    Calibrated gain ({result.recommendedGainPctPerNm.toFixed(3)} %/N·m) applied and saved locally. Run one more check if desired to confirm &lt; 3% error.
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={handleApply}
+                      className="px-3.5 py-2 text-xs font-semibold rounded-md bg-[#9B1B2B] hover:bg-[#B41F32] text-white transition-colors"
+                    >
+                      Apply Recommended Gain ({result.recommendedGainPctPerNm.toFixed(3)} %/N·m)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleStart}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-md border border-neutral-300 dark:border-neutral-700 text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      Re-Run Check
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Footer Controls (Torque Verification tab) */}
         {activeTab === 'torque' && (
           <div className="flex items-center justify-between px-5 py-3.5 border-t border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#0B0B0E]">
             <span className="text-[11px] font-mono text-neutral-500">
-              Pedal steadily at 75–90 RPM during torque verification.
+              Pedal steadily at 85–95 RPM during torque verification.
             </span>
             <div className="flex items-center gap-2">
               {status === 'running' ? (

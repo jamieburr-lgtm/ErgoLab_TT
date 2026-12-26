@@ -62,6 +62,10 @@ export interface PairedPowerSample {
   trainerPowerW: number;
   refPowerW: number;
   cadenceRpm: number;
+  refCadenceRpm?: number | null;
+  refTorqueNm?: number | null;
+  leftBalancePct?: number | null;
+  refIsStale?: boolean;
 }
 
 export interface StepAccuracyRow {
@@ -76,6 +80,11 @@ export interface StepAccuracyRow {
 
 export type AccuracyVerdict = 'pass' | 'caution' | 'recalibrate' | 'insufficient';
 
+export interface ZeroOffsetAuditMeta {
+  completedAtIso: string;
+  offsetValue?: number;
+}
+
 export interface CrossCheckSummary {
   completedAtIso: string;
   protocolName: string;
@@ -87,21 +96,100 @@ export interface CrossCheckSummary {
   meanBiasW: number;
   meanBiasPct: number;
   rmseW: number;
+  estimatedLagSec: number | null;
+  lagAlignedRmseW: number | null;
   loaLowerW: number;
   loaUpperW: number;
   rSquared: number | null;
   verdict: AccuracyVerdict;
   stepRows: StepAccuracyRow[];
+  zeroOffsetAtIso?: string;
+  zeroOffsetValue?: number;
+}
+
+/**
+ * Estimates BLE reporting latency between trainer and reference pedals by testing
+ * integer sample shifts in [-5..+5] (~±1.0s at 5 Hz) across all active samples
+ * (excluding stale readings) and minimizing bias-removed paired RMSE.
+ * Positive lag means the trainer lags behind the reference pedals.
+ */
+function estimateLagAlignedMetrics(
+  samples: PairedPowerSample[],
+  rawRmseW: number
+): { estimatedLagSec: number | null; lagAlignedRmseW: number | null } {
+  if (samples.length < 15) {
+    return { estimatedLagSec: null, lagAlignedRmseW: null };
+  }
+
+  // Estimate average sampling interval (typically 0.20s at 5 Hz)
+  let dtSum = 0;
+  let dtCount = 0;
+  for (let i = 1; i < samples.length; i++) {
+    const dt = samples[i].elapsedSec - samples[i - 1].elapsedSec;
+    if (dt > 0.05 && dt < 1.0) {
+      dtSum += dt;
+      dtCount += 1;
+    }
+  }
+  const avgDtSec = dtCount > 0 ? dtSum / dtCount : 0.2;
+
+  let bestShift = 0;
+  let bestZeroCenteredRmse = Infinity;
+  let bestAlignedRmse = rawRmseW;
+
+  for (let shift = -5; shift <= 5; shift++) {
+    const diffs: number[] = [];
+    for (let i = 0; i < samples.length; i++) {
+      const refIdx = i - shift;
+      if (refIdx < 0 || refIdx >= samples.length) continue;
+      const tSample = samples[i];
+      const rSample = samples[refIdx];
+      if (
+        tSample.refIsStale ||
+        rSample.refIsStale ||
+        tSample.trainerPowerW < 25 ||
+        rSample.refPowerW < 25
+      ) {
+        continue;
+      }
+      diffs.push(tSample.trainerPowerW - rSample.refPowerW);
+    }
+
+    if (diffs.length < 10) continue;
+    const meanDiff = diffs.reduce((a, b) => a + b, 0) / diffs.length;
+    const centeredRmse = Math.sqrt(
+      diffs.reduce((acc, d) => acc + (d - meanDiff) * (d - meanDiff), 0) / diffs.length
+    );
+    const totalRmse = Math.sqrt(diffs.reduce((acc, d) => acc + d * d, 0) / diffs.length);
+
+    // Require a slight margin to move off 0 lag so noise doesn't produce phantom lag
+    const margin = shift === 0 ? 0 : 0.35;
+    if (centeredRmse + margin < bestZeroCenteredRmse) {
+      bestZeroCenteredRmse = centeredRmse;
+      bestShift = shift;
+      bestAlignedRmse = totalRmse;
+    }
+  }
+
+  if (!Number.isFinite(bestZeroCenteredRmse)) {
+    return { estimatedLagSec: null, lagAlignedRmseW: null };
+  }
+
+  return {
+    estimatedLagSec: Number((bestShift * avgDtSec).toFixed(2)),
+    lagAlignedRmseW: Number(bestAlignedRmse.toFixed(1)),
+  };
 }
 
 export function computeCrossCheckSummary(
   samples: PairedPowerSample[],
   protocol: CrossCheckProtocol,
   trainerName: string,
-  referenceName: string
+  referenceName: string,
+  zeroOffsetMeta?: ZeroOffsetAuditMeta | null
 ): CrossCheckSummary {
   const valid = samples.filter(
-    (s) => !s.inSettleRamp && s.trainerPowerW >= 25 && s.refPowerW >= 25
+    (s) => !s.inSettleRamp && !s.refIsStale && s.trainerPowerW >= 25 && s.refPowerW >= 25
   );
 
   const stepRows: StepAccuracyRow[] = protocol.steps.map((step, idx) => {
@@ -146,11 +234,19 @@ export function computeCrossCheckSummary(
       meanBiasW: 0,
       meanBiasPct: 0,
       rmseW: 0,
+      estimatedLagSec: null,
+      lagAlignedRmseW: null,
       loaLowerW: 0,
       loaUpperW: 0,
       rSquared: null,
       verdict: 'insufficient',
       stepRows,
+      ...(zeroOffsetMeta
+        ? {
+            zeroOffsetAtIso: zeroOffsetMeta.completedAtIso,
+            zeroOffsetValue: zeroOffsetMeta.offsetValue,
+          }
+        : {}),
     };
   }
 
@@ -167,6 +263,8 @@ export function computeCrossCheckSummary(
   );
   const loaLowerW = meanBiasW - 1.96 * sdDiffW;
   const loaUpperW = meanBiasW + 1.96 * sdDiffW;
+
+  const { estimatedLagSec, lagAlignedRmseW } = estimateLagAlignedMetrics(samples, rmseW);
 
   // Pearson r^2 (meaningful when reference power has variance across steps or efforts)
   let sumXY = 0;
@@ -199,11 +297,19 @@ export function computeCrossCheckSummary(
     meanBiasW: Number(meanBiasW.toFixed(1)),
     meanBiasPct: Number(meanBiasPct.toFixed(2)),
     rmseW: Number(rmseW.toFixed(1)),
+    estimatedLagSec,
+    lagAlignedRmseW,
     loaLowerW: Number(loaLowerW.toFixed(1)),
     loaUpperW: Number(loaUpperW.toFixed(1)),
     rSquared,
     verdict,
     stepRows,
+    ...(zeroOffsetMeta
+      ? {
+          zeroOffsetAtIso: zeroOffsetMeta.completedAtIso,
+          zeroOffsetValue: zeroOffsetMeta.offsetValue,
+        }
+      : {}),
   };
 }
 
@@ -235,9 +341,13 @@ export function exportPowerCrossCheckCSV(
     `Mean Bias Trainer - Reference (W),${summary.meanBiasW}`,
     `Mean Bias (%),${summary.meanBiasPct}`,
     `Typical Error / RMSE (W),${summary.rmseW}`,
+    `Estimated Signal Lag Trainer vs Pedals (s),${summary.estimatedLagSec !== null ? summary.estimatedLagSec : '-'}`,
+    `Lag-Aligned RMSE (W),${summary.lagAlignedRmseW !== null ? summary.lagAlignedRmseW : '-'}`,
     `95% Limits of Agreement Lower (W),${summary.loaLowerW}`,
     `95% Limits of Agreement Upper (W),${summary.loaUpperW}`,
     `Linearity R^2,${summary.rSquared ?? '-'}`,
+    `Pedal Zero-Offset At (ISO),${summary.zeroOffsetAtIso ? escapeCsv(summary.zeroOffsetAtIso) : 'Not performed in session'}`,
+    `Pedal Zero-Offset Value,${summary.zeroOffsetValue !== undefined ? summary.zeroOffsetValue : '-'}`,
     `Verdict,${summary.verdict}`,
     '',
     '# Per-Step Summary',
@@ -255,7 +365,7 @@ export function exportPowerCrossCheckCSV(
     ),
     '',
     '# Synchronized Paired Power Stream',
-    'Elapsed (s),Step,Settling Ramp,Target (W),Trainer Power (W),Reference Power (W),Diff Trainer-Ref (W),Cadence (RPM)',
+    'Elapsed (s),Step,Settling Ramp,Target (W),Trainer Power (W),Reference Power (W),Diff Trainer-Ref (W),Trainer Cadence (RPM),Reference Cadence (RPM),Reference Torque (N·m),Left Balance (%),Ref Stale',
     ...samples.map((s) =>
       [
         s.elapsedSec.toFixed(2),
@@ -266,6 +376,10 @@ export function exportPowerCrossCheckCSV(
         s.refPowerW.toFixed(1),
         (s.trainerPowerW - s.refPowerW).toFixed(1),
         s.cadenceRpm.toFixed(1),
+        s.refCadenceRpm !== null && s.refCadenceRpm !== undefined ? s.refCadenceRpm.toFixed(0) : '',
+        s.refTorqueNm !== null && s.refTorqueNm !== undefined ? s.refTorqueNm.toFixed(2) : '',
+        s.leftBalancePct !== null && s.leftBalancePct !== undefined ? s.leftBalancePct.toFixed(1) : '',
+        s.refIsStale ? 'yes' : 'no',
       ].join(',')
     ),
   ];
